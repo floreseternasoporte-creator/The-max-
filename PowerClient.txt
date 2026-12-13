@@ -1,0 +1,1011 @@
+-- PowerClient | StarterPlayer > StarterPlayerScripts.
+-- Tentáculos / Puño astral / Cadenas del Abismo / Tormenta de Rayos. Efectos locales, selector y controles táctiles.
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+while not Workspace.CurrentCamera do
+	task.wait()
+end
+local playing = false
+script:SetAttribute("ImpactoPlaying", false)
+local visual = script.Parent:WaitForChild("PowerVFX", 15)
+assert(visual and visual:IsA("LocalScript"), "Falta el LocalScript PowerVFX en StarterPlayerScripts")
+local astral = script.Parent:WaitForChild("PowerAstral", 15)
+assert(astral and astral:IsA("LocalScript"), "Falta PowerAstral en StarterPlayerScripts")
+local function ready()
+	return visual:GetAttribute("ImpactoReady") and astral:GetAttribute("ImpactoReady")
+end
+local deadline = os.clock() + 20
+while not ready() and os.clock() < deadline do
+	task.wait(0.05)
+end
+if not ready() then
+	warn("[PowerClient] Los efectos aún no están listos. Comprueba que esté activo y revisa PowerRemotes.")
+end
+
+local function waitRemote(parent, name)
+	local r = parent:WaitForChild(name, 15)
+	while not r do
+		warn(
+			"[PowerClient] No llega "
+				.. name
+				.. ": falta el Script PowerSystem en ServerScriptService (o esta desactivado). Sigo esperando..."
+		)
+		r = parent:WaitForChild(name, 15)
+	end
+	return r
+end
+
+local remotes = waitRemote(RS, "PowerRemotes")
+local SelectPower = waitRemote(remotes, "SelectPower")
+local UseAbility = waitRemote(remotes, "UseAbility")
+local CooldownEvt = waitRemote(remotes, "Cooldown")
+local StateEvt = waitRemote(remotes, "State")
+
+-- DATOS
+----------------------------------------------------------------------
+local RED = Color3.fromRGB(255, 52, 36)
+local GOLD = Color3.fromRGB(255, 190, 90)
+
+local POWERS = {
+	{
+		id = "Chains",
+		name = "CADENAS DEL ABISMO",
+		color = Color3.fromRGB(255, 106, 83),
+		abilities = {
+			{
+				name = "Cadena atrapadora",
+				short = "Atrapar",
+				cd = 9,
+				desc = "Levanta a un rival y lo estrella contra el suelo.",
+			},
+			{
+				name = "Tormenta de cadenas",
+				short = "Tormenta",
+				cd = 14,
+				desc = "Inmoviliza hasta ocho enemigos a tu alrededor.",
+			},
+			{
+				name = "Látigo circular",
+				short = "Látigo",
+				cd = 7,
+				desc = "Gira las cadenas y empuja a los rivales cercanos.",
+			},
+			{
+				name = "Prisión del abismo",
+				short = "Prisión",
+				cd = 30,
+				desc = "Encierra y aplasta hasta cuatro enemigos.",
+			},
+		},
+	},
+	{
+		id = "Lightning",
+		name = "TORMENTA DE RAYOS",
+		color = Color3.fromRGB(97, 212, 255),
+		abilities = {
+			{
+				name = "Arco voltaico",
+				short = "Arco",
+				cd = 4,
+				desc = "Encadena hasta 3 blancos y los electriza por 5 s.",
+			},
+			{
+				name = "Paso de luz",
+				short = "Paso",
+				cd = 6,
+				desc = "Avanza 42 studs y electriza a los rivales al pasar.",
+			},
+			{
+				name = "Pulso iónico",
+				short = "Pulso",
+				cd = 10,
+				desc = "Repele y consume la carga para sumar 12 de daño.",
+			},
+			{
+				name = "Juicio del cielo",
+				short = "Juicio",
+				cd = 28,
+				desc = "Dos descargas. Consume la carga y suma 12 de daño.",
+			},
+		},
+	},
+	{
+		id = "Astral",
+		name = "PUÑO ASTRAL",
+		color = Color3.fromRGB(117, 218, 255),
+		abilities = {
+			{
+				name = "Brújula del pulso",
+				short = "Brújula",
+				cd = 18,
+				desc = "Abre el sello y gana un 20 % de daño durante 10 s.",
+			},
+			{ name = "Puño de vacío", short = "Vacío", cd = 3, desc = "Proyecta un golpe de aire hasta 95 studs." },
+			{
+				name = "Ráfaga de siete",
+				short = "Ráfaga",
+				cd = 7,
+				desc = "Entra en guardia, avanza y encadena siete golpes.",
+			},
+			{
+				name = "Doble creciente",
+				short = "Giro",
+				cd = 8,
+				desc = "Barre el suelo y eleva al rival con la segunda patada.",
+			},
+			{
+				name = "Caída meteórica",
+				short = "Caída",
+				cd = 11,
+				desc = "Salta hacia delante y fractura el suelo al caer.",
+			},
+			{
+				name = "Cielo de mil ecos",
+				short = "Ecos",
+				cd = 32,
+				desc = "Tres ondas de presión y un estallido en 36 studs.",
+			},
+			{ name = "Golpe", short = "Golpe", cd = 0.3 },
+		},
+	},
+	{
+		id = "Tentacles",
+		name = "TENTÁCULOS · MAREA NEGRA",
+		color = Color3.fromRGB(255, 105, 158),
+		abilities = {
+			{ name = "Presa del abismo", short = "Presa", cd = 8, desc = "Pulsa de nuevo para lanzar o espera para aplastar." },
+			{ name = "Filo de marea", short = "Doble filo", cd = 6, desc = "Dos barridos frontales. El segundo empuja." },
+			{ name = "Resaca negra", short = "Resaca", cd = 12, desc = "Atrae a tres rivales y ralentiza sus pasos." },
+			{
+				name = "Corona del Leviatán",
+				short = "Leviatán",
+				cd = 32,
+				desc = "Eleva hasta cuatro rivales y azótalos contra el suelo.",
+			},
+		},
+	},
+}
+local KEYS = {
+	{ Enum.KeyCode.One, Enum.KeyCode.Z },
+	{ Enum.KeyCode.Two, Enum.KeyCode.X },
+	{ Enum.KeyCode.Three, Enum.KeyCode.C },
+	{ Enum.KeyCode.Four, Enum.KeyCode.V },
+	{ Enum.KeyCode.Five, Enum.KeyCode.B },
+	{ Enum.KeyCode.Six, Enum.KeyCode.N },
+	{ Enum.KeyCode.Seven, Enum.KeyCode.F },
+}
+
+----------------------------------------------------------------------
+-- UTILIDADES UI
+----------------------------------------------------------------------
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function corner(o, r)
+	return new("UICorner", { CornerRadius = r or UDim.new(0, 10) }, o)
+end
+
+local function stroke(o, color, th, tr, mode)
+	return new("UIStroke", {
+		Color = color,
+		Thickness = th,
+		Transparency = tr or 0,
+		ApplyStrokeMode = mode or Enum.ApplyStrokeMode.Border,
+	}, o)
+end
+
+local function tw(o, t, props, style, dir)
+	local tween =
+		TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
+	tween:Play()
+	return tween
+end
+
+local function label(parent, props)
+	local d = {
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Color3.new(1, 1, 1),
+		TextScaled = false,
+		TextWrapped = true,
+		BorderSizePixel = 0,
+	}
+	for k, v in pairs(props) do
+		d[k] = v
+	end
+	return new("TextLabel", d, parent)
+end
+
+local function setControls(enabled)
+	pcall(function()
+		local pm = require(player:WaitForChild("PlayerScripts", 8):WaitForChild("PlayerModule", 8))
+		local c = pm:GetControls()
+		if enabled then
+			c:Enable()
+		else
+			c:Disable()
+		end
+	end)
+end
+
+local gui = new("ScreenGui", {
+	Name = "PowerUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 50,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, player:WaitForChild("PlayerGui"))
+
+-- barras cinematograficas (arriba y abajo)
+local barTop = new(
+	"Frame",
+	{ Size = UDim2.new(1, 0, 0, 0), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, ZIndex = 100 },
+	gui
+)
+local barBot = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.fromScale(0, 1),
+	BackgroundColor3 = Color3.new(0, 0, 0),
+	BorderSizePixel = 0,
+	ZIndex = 100,
+}, gui)
+
+local function bars(show, t)
+	local h = show and 0.046 or 0
+	tw(barTop, t or 0.5, { Size = UDim2.new(1, 0, h, 0) })
+	tw(barBot, t or 0.5, { Size = UDim2.new(1, 0, h, 0) })
+end
+
+-- fundido a negro
+local fade = new("Frame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.new(0, 0, 0),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ZIndex = 200,
+	Active = false,
+}, gui)
+
+----------------------------------------------------------------------
+-- CAMARA CINEMATOGRAFICA (orbita sobre el campo de batalla)
+----------------------------------------------------------------------
+local function startOrbit()
+	local cam = Workspace.CurrentCamera
+	cam.CameraType = Enum.CameraType.Scriptable
+	cam.FieldOfView = 62
+	local t0 = os.clock()
+	RunService:BindToRenderStep("PowerOrbit", Enum.RenderPriority.Camera.Value + 2, function()
+		local t = os.clock() - t0
+		local pos = Vector3.new(math.sin(t * 0.062) * 64, 31 + math.sin(t * 0.17) * 8, 149 - 32 * math.sin(t * 0.066))
+		local camNow = Workspace.CurrentCamera
+		if not camNow then
+			return
+		end
+		local vp = camNow.ViewportSize
+		local offset = vp.X > vp.Y * 1.27 and -246 or 0
+		local look = Vector3.new(offset, 175 + math.sin(t * 0.11) * 15, -560)
+		camNow.CameraType = Enum.CameraType.Scriptable
+		camNow.CFrame = CFrame.lookAt(pos, look)
+		camNow.Focus = CFrame.new(look)
+	end)
+end
+
+local function stopOrbit()
+	pcall(function()
+		RunService:UnbindFromRenderStep("PowerOrbit")
+	end)
+	local cam = Workspace.CurrentCamera
+	cam.CameraType = Enum.CameraType.Custom
+	cam.FieldOfView = 70
+end
+
+----------------------------------------------------------------------
+-- PANTALLA DE SELECCION
+----------------------------------------------------------------------
+-- Trazos geométricos en vez de depender de las fuentes emoji del dispositivo.
+local function glyph(parent, which, color, pixels)
+	local box = new("Frame", {
+		Size = UDim2.fromOffset(44, 44),
+		Position = UDim2.fromScale(0.5, 0.5),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundTransparency = 1,
+	}, parent)
+	new("UIScale", { Scale = pixels / 44 }, box)
+	local function line(a, b, c, d, w)
+		new("Frame", {
+			Position = UDim2.fromOffset((a + c) / 2, (b + d) / 2),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(math.sqrt((c - a) ^ 2 + (d - b) ^ 2) + 1, w or 2.7),
+			Rotation = math.deg(math.atan2(d - b, c - a)),
+			BackgroundColor3 = color,
+			BorderSizePixel = 0,
+		}, box)
+	end
+	local function oval(x, y, w, h, a)
+		local t = new("Frame", {
+			Position = UDim2.fromOffset(x, y),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(w, h),
+			Rotation = a or 0,
+			BackgroundTransparency = 1,
+		}, box)
+		corner(t, UDim.new(1, 0))
+		stroke(t, color, 2.3)
+	end
+	if which >= 11 then
+		local function path(pts)
+			for j = 2, #pts do
+				local a, b = pts[j - 1], pts[j]
+				line(a[1], a[2], b[1], b[2], math.max(1.6, 5 - j * 0.39))
+			end
+		end
+		if which == 11 then
+			path({ { 9, 39 }, { 9, 28 }, { 15, 22 }, { 29, 19 }, { 34, 13 }, { 31, 7 }, { 24, 6 }, { 20, 11 }, { 23, 14 } })
+			path({ { 16, 40 }, { 19, 30 }, { 32, 27 }, { 38, 22 } })
+			oval(29, 33, 5, 5)
+		elseif which == 12 then
+			path({ { 4, 27 }, { 12, 16 }, { 25, 10 }, { 40, 9 }, { 33, 14 } })
+			path({ { 39, 20 }, { 31, 29 }, { 18, 34 }, { 4, 34 }, { 11, 29 } })
+		elseif which == 13 then
+			path({ { 36, 36 }, { 22, 40 }, { 9, 34 }, { 4, 22 }, { 9, 10 }, { 21, 5 }, { 31, 8 }, { 36, 17 }, { 33, 26 }, {
+				24,
+				29,
+			}, {
+				18,
+				25,
+			}, {
+				18,
+				19,
+			}, {
+				23,
+				17,
+			} })
+		else
+			for j = -1, 1 do
+				local x = 22 + j * 11
+				path({ { 22 + j * 6, 39 }, { x, 30 }, { x - j * 3, 20 }, { x + j * 4, 12 }, { x + j * 6, 6 + math.abs(
+					j
+				) * 5 } })
+			end
+			oval(22, 23, 10, 10)
+		end
+	elseif which == 5 then
+		for i = 0, 7 do
+			local a = i * math.pi / 4
+			line(22 + math.cos(a) * 7, 22 + math.sin(a) * 7, 22 + math.cos(a) * 19, 22 + math.sin(a) * 19, 2)
+		end
+		oval(22, 22, 25, 25)
+		oval(22, 22, 9, 9)
+	elseif which == 6 then
+		oval(28, 22, 20, 20)
+		line(4, 17, 21, 17, 2)
+		line(8, 22, 30, 22, 3)
+		line(4, 27, 21, 27, 2)
+	elseif which == 7 then
+		for i = 1, 3 do
+			line(i * 10 - 6, 35, i * 10 + 9, 8, 4)
+		end
+	elseif which == 8 then
+		line(7, 9, 10, 27)
+		line(10, 27, 19, 36)
+		line(19, 36, 34, 36)
+		line(34, 36, 40, 24)
+		line(40, 24, 29, 30)
+		line(29, 30, 17, 26)
+		line(17, 26, 7, 9)
+	elseif which == 9 then
+		line(22, 5, 22, 34)
+		line(13, 24, 22, 34)
+		line(22, 34, 31, 24)
+		line(4, 38, 40, 38)
+		line(6, 15, 13, 21)
+		line(37, 15, 31, 21)
+	elseif which == 10 then
+		line(8, 24, 8, 14)
+		line(8, 14, 31, 10)
+		line(31, 10, 34, 22)
+		line(34, 22, 27, 35)
+		line(27, 35, 16, 36)
+		line(16, 36, 8, 24)
+		for k = 1, 3 do
+			line(9 + k * 6, 14, 10 + k * 6, 23, 2)
+		end
+		line(34, 21, 22, 25)
+	elseif which == 1 then
+		line(27, 3, 12, 24, 4)
+		line(12, 24, 31, 19, 3.5)
+		line(31, 19, 17, 41, 4)
+		line(27, 3, 22, 17, 2)
+	elseif which == 2 then
+		for i = 0, 1 do
+			line(10 + 13 * i, 9, 21 + 13 * i, 22, 3)
+			line(21 + 13 * i, 22, 10 + 13 * i, 35, 3)
+		end
+	elseif which == 3 then
+		oval(22, 22, 35, 35)
+		oval(22, 22, 18, 18)
+		line(22, 18, 22, 26)
+	elseif which == 4 then
+		line(6, 16, 12, 32)
+		line(12, 32, 32, 32)
+		line(32, 32, 38, 16)
+		line(6, 16, 16, 22)
+		line(16, 22, 22, 7)
+		line(22, 7, 28, 22)
+		line(28, 22, 38, 16)
+		line(15, 37, 29, 37)
+	else
+		oval(16, 28, 13, 23, 42)
+		oval(28, 16, 13, 23, 42)
+		line(17, 27, 27, 17)
+	end
+end
+local function buildSelection()
+	local root = new(
+		"CanvasGroup",
+		{
+			Name = "Select",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			GroupTransparency = 1,
+			ZIndex = 110,
+		},
+		gui
+	)
+	local shadow = new(
+		"Frame",
+		{ Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(4, 8, 17), BorderSizePixel = 0 },
+		root
+	)
+	new("UIGradient", { Transparency = NumberSequence.new(0.08, 0.8), Rotation = -16 }, shadow)
+	local panel = new("Frame", {
+		Size = UDim2.fromOffset(514, 526),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundTransparency = 0.06,
+		BorderSizePixel = 0,
+		BackgroundColor3 = Color3.fromRGB(10, 16, 29),
+	}, root)
+	corner(panel, UDim.new(0, 16))
+	local edge = stroke(panel, GOLD, 1.4, 0.44)
+	local scale = new("UIScale", {}, panel)
+	local function fit()
+		local vp = root.AbsoluteSize
+		if vp.X < 10 or vp.Y < 10 then
+			vp = Workspace.CurrentCamera.ViewportSize
+		end
+		scale.Scale = math.min((vp.X - 24) / 514, (vp.Y - 24) / 526, 1.32)
+		local cx = vp.X > vp.Y * 1.27 and math.max(vp.X * 0.28, 514 * scale.Scale / 2 + 43) or vp.X * 0.5
+		panel.Position = UDim2.new(0, math.round(cx), 0.5, 0)
+	end
+	fit()
+	root:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+	local function txt(x, y, w, h, text, size, face)
+		return label(panel, {
+			Text = text,
+			TextSize = size,
+			Font = face or Enum.Font.GothamMedium,
+			TextColor3 = Color3.fromRGB(222, 227, 237),
+			Position = UDim2.fromOffset(x, y),
+			Size = UDim2.fromOffset(w, h),
+			TextXAlignment = Enum.TextXAlignment.Left,
+		})
+	end
+	local selected = POWERS[4]
+	local gold = txt(24, 14, 382, 18, "C I U D A D E L A    /    E C L I P S E", 12, Enum.Font.GothamBold)
+	gold.TextColor3 = GOLD
+	txt(22, 31, 468, 42, "Elige tu estilo de combate", 34, Enum.Font.Antique)
+	local tabs, rows = {}, {}
+	for i, pw in ipairs(POWERS) do
+		local button = new("TextButton", {
+			Size = UDim2.fromOffset(110, 64),
+			Position = UDim2.fromOffset(22 + (i - 1) * 120, 82),
+			BackgroundColor3 = Color3.fromRGB(22, 31, 50),
+			Text = "",
+			AutoButtonColor = false,
+			BorderSizePixel = 0,
+		}, panel)
+		corner(button, UDim.new(0, 9))
+		local icon = new(
+			"Frame",
+			{ Position = UDim2.fromOffset(37, 2), Size = UDim2.fromOffset(36, 34), BackgroundTransparency = 1 },
+			button
+		)
+		glyph(icon, i == 4 and 11 or i == 3 and 5 or i == 2 and 1 or 0, pw.color, 31)
+		local desc = label(button, {
+			Position = UDim2.fromOffset(1, 35),
+			Size = UDim2.fromOffset(108, 26),
+			Text = ({ "Cadenas", "Rayos", "Puño astral", "Tentáculos" })[i],
+			TextXAlignment = Enum.TextXAlignment.Center,
+			TextSize = 16,
+		})
+		tabs[i] = { btn = button, desc = desc, edge = stroke(button, pw.color, 1.6) }
+	end
+	for i = 1, 6 do
+		local y = 156 + (i - 1) * 46
+		local numeral = txt(22, y, 39, 40, tostring(i), 24, Enum.Font.Antique)
+		local title = txt(61, y, 330, 20, "", 17, Enum.Font.GothamBold)
+		local detail = txt(61, y + 19, 432, 21, "", 14)
+		detail.TextColor3 = Color3.fromRGB(182, 196, 220)
+		local timer = txt(403, y, 87, 21, "", 14)
+		timer.TextXAlignment = Enum.TextXAlignment.Right
+		rows[i] = { numeral, title, detail, timer }
+	end
+	local confirm = new("TextButton", {
+		Position = UDim2.fromOffset(22, 437),
+		Size = UDim2.fromOffset(470, 51),
+		Text = "ELEGIR PODER",
+		TextSize = 17,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Color3.fromRGB(7, 16, 27),
+		BorderSizePixel = 0,
+	}, panel)
+	corner(confirm, UDim.new(0, 9))
+	local foot = txt(21, 494, 472, 24, "", 13)
+	foot.TextColor3 = Color3.fromRGB(190, 200, 218)
+	foot.TextXAlignment = Enum.TextXAlignment.Center
+	local function selectPower(pw)
+		selected = pw
+		local astral = pw.id == "Astral"
+		edge.Color = pw.color
+		for i, t in ipairs(tabs) do
+			local on = POWERS[i] == pw
+			t.edge.Transparency = on and 0.03 or 0.77
+			t.btn.BackgroundColor3 = on and pw.color:Lerp(Color3.fromRGB(9, 15, 26), 0.79) or Color3.fromRGB(20, 26, 38)
+			t.desc.TextColor3 = on and Color3.new(1, 1, 1) or Color3.fromRGB(165, 171, 184)
+		end
+		for i, row in ipairs(rows) do
+			local ab = pw.abilities[i]
+			local y = 156 + (i - 1) * (astral and 46 or 65) + (astral and 0 or 11)
+			for j, el in ipairs(row) do
+				el.Visible = ab ~= nil
+				el.Position = UDim2.fromOffset(({ 22, 61, 61, 403 })[j], y + (j == 3 and 19 or 0))
+			end
+			if ab then
+				row[1].TextColor3 = i == (astral and 6 or 4) and GOLD or pw.color
+				row[2].Text = ab.name
+				row[3].Text = ab.desc
+				row[4].TextColor3 = pw.color
+				row[4].Text = ab.cd .. " s"
+			end
+		end
+		foot.Text = pw.id == "Tentacles" and "Con Presa, gira y vuelve a pulsar para elegir el lanzamiento."
+			or astral and "Combo de tres golpes   /   F, clic o botón Golpe"
+			or "Usa los botones, los números o las teclas Z, X, C, V"
+		confirm.BackgroundColor3 = pw.color:Lerp(Color3.new(1, 1, 1), 0.22)
+	end
+	for i, t in ipairs(tabs) do
+		t.btn.Activated:Connect(function()
+			selectPower(POWERS[i])
+		end)
+	end
+	selectPower(selected)
+	tw(root, 0.45, { GroupTransparency = 0 })
+	return root, confirm, function()
+		return selected
+	end
+end
+
+-- BARRA DE HABILIDADES (botones circulares)
+----------------------------------------------------------------------
+local slots, cdEnd, cdTotal = {}, {}, {}
+local currentPower
+local banner
+
+local function showBanner(text, big)
+	if not banner then
+		return
+	end
+	banner.Text = text
+	banner.TextTransparency = 1
+	banner.TextSize = big and 32 or 25
+	banner.Position = UDim2.new(0.5, 0, 0.21, 14)
+	local bs = banner:FindFirstChildOfClass("UIStroke")
+	bs.Transparency = 1
+	tw(banner, 0.18, { TextTransparency = 0, Position = UDim2.new(0.5, 0, 0.21, 0) }, Enum.EasingStyle.Back)
+	tw(bs, 0.18, { Transparency = 0.2 })
+	task.delay(big and 2.4 or 1.0, function()
+		if banner.Text == text then
+			tw(banner, 0.6, { TextTransparency = 1 })
+			tw(bs, 0.6, { Transparency = 1 })
+		end
+	end)
+	if big then
+		bars(true, 0.3)
+		task.delay(3.4, function()
+			bars(false, 0.6)
+		end)
+	end
+end
+
+local function pop(slot)
+	slot.scale.Scale = 0.82
+	tw(slot.scale, 0.28, { Scale = 1 }, Enum.EasingStyle.Back)
+	slot.stroke.Thickness = 7
+	tw(slot.stroke, 0.35, { Thickness = 3 })
+end
+
+local throwUntil = 0
+StateEvt.OnClientEvent:Connect(function(kind, value)
+	if kind == "Throw" then
+		throwUntil = value
+	end
+end)
+local function canThrow(i)
+	return i == 1 and currentPower and currentPower.id == "Tentacles" and throwUntil > Workspace:GetServerTimeNow()
+end
+local function press(i)
+	local slot = slots[i]
+	if not slot or not currentPower or not playing then
+		return
+	end
+	if canThrow(i) then
+		throwUntil = 0
+		pop(slot)
+		UseAbility:FireServer(1)
+		return
+	end
+	if os.clock() < (cdEnd[i] or 0) then
+		slot.scale.Scale = 0.92
+		tw(slot.scale, 0.2, { Scale = 1 }, Enum.EasingStyle.Back)
+		return
+	end
+	pop(slot)
+	UseAbility:FireServer(i)
+end
+
+local function buildHotbar(power)
+	local accent = power.color
+	local dark = Color3.fromRGB(12, 17, 29)
+	local bar = new("Frame", {
+		Name = "Hotbar",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -20),
+		Size = UDim2.fromOffset(380, 102),
+		BackgroundTransparency = 1,
+		ZIndex = 20,
+	}, gui)
+	local scale = new("UIScale", {}, bar)
+	local astral = power.id == "Astral"
+	local holders = {}
+	local function fit()
+		local vp = gui.AbsoluteSize
+		if vp.X < 1 or vp.Y < 1 then
+			vp = Workspace.CurrentCamera.ViewportSize
+		end
+		local portrait = vp.Y > vp.X
+		local touch = UIS.TouchEnabled
+		local available = touch and not portrait and vp.X - 272 or vp.X - 32
+		local double = astral and (available < 470 or portrait)
+		local width = double and 380 or #power.abilities * 95
+		local height = double and 204 or 102
+		bar.Size = UDim2.fromOffset(width, height)
+		scale.Scale =
+			math.clamp(math.min(available / width, vp.Y / (touch and (double and 549 or 457) or 640)), 0.54, 1.09)
+		bar.Position = UDim2.new(0.5, 0, 1, touch and (portrait and -169 or -15) or -23)
+		for i, h in ipairs(holders) do
+			local x = (i - 1) * 95
+			local y = 0
+			if double then
+				x = i <= 3 and x + 47 or (i - 4) * 95
+				y = i > 3 and 102 or 0
+			end
+			h.Position = UDim2.fromOffset(x, y)
+		end
+	end
+	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+	local motion = new("TextButton", {
+		Position = UDim2.new(1, -15, 0, 53),
+		AnchorPoint = Vector2.new(1, 0),
+		Size = UDim2.fromOffset(128, 34),
+		BackgroundColor3 = dark,
+		BackgroundTransparency = 0.21,
+		TextColor3 = accent,
+		TextSize = 12,
+		Font = Enum.Font.GothamBold,
+		Text = "Cámara · Cine",
+		BorderSizePixel = 0,
+		ZIndex = 35,
+	}, gui)
+	corner(motion, UDim.new(0, 9))
+	motion.Activated:Connect(function()
+		local reduced = not player:GetAttribute("ReducedCamera")
+		player:SetAttribute("ReducedCamera", reduced)
+		motion.Text = reduced and "Cámara · Suave" or "Cámara · Cine"
+		if reduced then
+			tw(Workspace.CurrentCamera, 0.2, { FieldOfView = 70 })
+		end
+	end)
+	for i, ab in ipairs(power.abilities) do
+		local ult = i == (astral and 6 or 4)
+		local color = ult and GOLD or astral and (i == 4 or i == 7) and Color3.fromRGB(255, 133, 166) or accent
+		local holder = new("Frame", {
+			Size = UDim2.fromOffset(95, 102),
+			Position = UDim2.fromOffset((i - 1) * 95, 0),
+			BackgroundTransparency = 1,
+		}, bar)
+		holders[i] = holder
+		local btn = new("TextButton", {
+			Size = UDim2.fromOffset(71, 71),
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, 4),
+			BackgroundColor3 = dark,
+			Text = "",
+			AutoButtonColor = false,
+			BorderSizePixel = 0,
+		}, holder)
+		corner(btn, UDim.new(1, 0))
+		local st = stroke(btn, color, 2.5)
+		local shrink = new("UIScale", {}, btn)
+		local inner = new("Frame", {
+			Size = UDim2.fromScale(0.86, 0.86),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			BackgroundColor3 = color,
+			BackgroundTransparency = 0.87,
+			BorderSizePixel = 0,
+		}, btn)
+		corner(inner, UDim.new(1, 0))
+		stroke(inner, color, 1, 0.6)
+		glyph(
+			inner,
+			power.id == "Tentacles" and (10 + i)
+				or astral and ({ 5, 6, 7, 8, 9, 4, 10 })[i]
+				or (i == 1 and power.id == "Chains") and 0
+				or i,
+			color,
+			39
+		)
+		local overlay = new("Frame", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = dark,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 5,
+		}, btn)
+		corner(overlay, UDim.new(1, 0))
+		local cdText = label(overlay, { Size = UDim2.fromScale(1, 1), Text = "", TextSize = 25, ZIndex = 6 })
+		local badge = label(btn, {
+			Size = UDim2.fromOffset(24, 24),
+			Position = UDim2.new(1, -18, 0, -3),
+			Text = i == 7 and "F" or tostring(i),
+			TextSize = 13,
+			TextColor3 = dark,
+			BackgroundColor3 = color,
+			BackgroundTransparency = 0,
+			ZIndex = 9,
+		})
+		corner(badge, UDim.new(1, 0))
+		local name = label(holder, {
+			Position = UDim2.fromOffset(0, 79),
+			Size = UDim2.fromOffset(95, 23),
+			TextSize = 12,
+			Text = ab.short or ab.name,
+			TextColor3 = Color3.fromRGB(244, 244, 255),
+			TextStrokeTransparency = 0.3,
+		})
+		btn.Activated:Connect(function()
+			press(i)
+		end)
+		slots[i] = { btn = btn, stroke = st, overlay = overlay, text = cdText, scale = shrink, color = color }
+	end
+	fit()
+	if astral then
+		local info = label(gui, {
+			TextColor3 = accent,
+			Position = UDim2.new(0.5, 0, 0, 16),
+			Size = UDim2.fromOffset(181, 27),
+			AnchorPoint = Vector2.new(0.5, 0),
+			BackgroundColor3 = dark,
+			BackgroundTransparency = 0.18,
+			TextSize = 13,
+			ZIndex = 32,
+			Visible = false,
+		})
+		corner(info, UDim.new(0, 8))
+		local untilTick = 0
+		RunService.RenderStepped:Connect(function()
+			if os.clock() < untilTick then
+				return
+			end
+			untilTick = os.clock() + 0.091
+			local remaining = (player.Character and player.Character:GetAttribute("PulseUntil") or 0)
+				- Workspace:GetServerTimeNow()
+			info.Visible = playing and remaining > 0
+			if info.Visible then
+				info.Text = string.format("Brújula  +20 %%   ·   %.1f s", remaining)
+			end
+		end)
+	end
+	banner = label(gui, {
+		Size = UDim2.new(0.85, 0, 0, 50),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.21),
+		Text = "",
+		Font = Enum.Font.Antique,
+		TextTransparency = 1,
+		ZIndex = 30,
+		TextColor3 = Color3.fromRGB(242, 246, 255),
+	})
+	stroke(banner, accent, 2, 1, Enum.ApplyStrokeMode.Contextual)
+end
+
+-- bucle de recarga
+RunService.RenderStepped:Connect(function()
+	local now = os.clock()
+	for i, s in pairs(slots) do
+		local e = cdEnd[i]
+		if canThrow(i) then
+			s.overlay.BackgroundTransparency = 0.12
+			s.text.TextSize = 14
+			s.text.Text = "LANZAR"
+			s.stroke.Color = GOLD
+		elseif e and now < e then
+			s.text.TextSize = 25
+			local remain = e - now
+			local frac = 1 - remain / math.max(cdTotal[i] or 1, 0.1)
+			s.overlay.BackgroundTransparency = 0.3 + 0.55 * frac
+			s.text.Text = remain >= 3 and tostring(math.ceil(remain)) or string.format("%.1f", remain)
+			s.stroke.Color = Color3.fromRGB(110, 90, 92)
+		elseif e then
+			cdEnd[i] = nil
+			s.overlay.BackgroundTransparency = 1
+			s.text.Text = ""
+			s.stroke.Color = s.color
+			pop(s)
+		end
+	end
+end)
+
+CooldownEvt.OnClientEvent:Connect(function(idx, dur)
+	local wasReady = os.clock() >= (cdEnd[idx] or 0)
+	if dur <= 0 then
+		cdEnd[idx] = 0
+		return
+	end
+	cdEnd[idx] = os.clock() + dur
+	cdTotal[idx] = dur
+	if wasReady and currentPower then
+		local ab = currentPower.abilities[idx]
+		if ab and idx ~= 7 then
+			showBanner(string.upper(ab.name), idx == (currentPower.id == "Astral" and 6 or 4))
+		end
+	end
+end)
+
+-- teclado
+UIS.InputBegan:Connect(function(input, processed)
+	if processed or not currentPower then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 and currentPower.id == "Astral" then
+		press(7)
+		return
+	end
+	for i, keys in ipairs(KEYS) do
+		if input.KeyCode == keys[1] or input.KeyCode == keys[2] then
+			press(i)
+		end
+	end
+end)
+
+----------------------------------------------------------------------
+-- FLUJO PRINCIPAL
+----------------------------------------------------------------------
+local function chosen(power, root)
+	tw(fade, 0.27, { BackgroundTransparency = 0 })
+	task.wait(0.33)
+	root:Destroy()
+	stopOrbit()
+	currentPower = power
+	local title = label(gui, {
+		Size = UDim2.fromScale(0.9, 0.135),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Text = power.name,
+		Font = Enum.Font.Antique,
+		TextScaled = true,
+		TextColor3 = power.color,
+		TextTransparency = 1,
+		ZIndex = 210,
+	})
+	new("UITextSizeConstraint", { MaxTextSize = 54 }, title)
+	tw(title, 0.32, { TextTransparency = 0 })
+	task.wait(0.78)
+	tw(title, 0.4, { TextTransparency = 1 })
+	tw(fade, 0.62, { BackgroundTransparency = 1 })
+	bars(false, 0.3)
+	task.delay(0.7, function()
+		title:Destroy()
+	end)
+	setControls(true)
+	buildHotbar(power)
+	playing = true
+	script:SetAttribute("ImpactoPlaying", true)
+end
+
+local function run()
+	while not Workspace:GetAttribute("BattlefieldReady") do
+		task.wait(0.15)
+	end
+	if not player.Character then
+		player.CharacterAdded:Wait()
+	end
+	-- Se da prioridad exclusiva a la introducción. También admite instalar sólo el mapa y los poderes.
+	local start = os.clock()
+	while player:GetAttribute("IntroTerminada") == nil and os.clock() - start < 2 do
+		task.wait(0.08)
+	end
+	while player:GetAttribute("IntroTerminada") == false and os.clock() - start < 60 do
+		task.wait(0.1)
+	end
+	gui.Enabled = true
+	task.wait(0.26)
+	setControls(false)
+	startOrbit()
+	bars(true, 1.0)
+	local root, confirm, getSelected = buildSelection()
+
+	local busy = false
+	confirm.Activated:Connect(function()
+		if busy then
+			return
+		end
+		busy = true
+		local power = getSelected()
+		for _, child in ipairs(root:GetDescendants()) do
+			if child:IsA("TextButton") then
+				child.Active = false
+			end
+		end
+		confirm.Text = "INVOCANDO..."
+		local ok = false
+		local conn
+		conn = StateEvt.OnClientEvent:Connect(function(kind, id)
+			if kind == "Selected" and id == power.id then
+				ok = true
+			end
+		end)
+		SelectPower:FireServer(power.id)
+		local w = os.clock()
+		while not ok and os.clock() - w < 4 do
+			task.wait(0.05)
+		end
+		conn:Disconnect()
+		if not ok then
+			confirm.Text = "ELEGIR PODER"
+			for _, child in ipairs(root:GetDescendants()) do
+				if child:IsA("TextButton") then
+					child.Active = true
+				end
+			end
+			busy = false
+			return
+		end
+		tw(root, 0.6, { GroupTransparency = 1 })
+		chosen(power, root)
+	end)
+end
+
+task.spawn(function()
+	local ok, err = xpcall(run, debug.traceback)
+	if not ok then
+		warn("[PowerClient] " .. tostring(err))
+		pcall(stopOrbit)
+		setControls(true)
+	end
+end)

@@ -1,0 +1,2042 @@
+--[[
+POWER SYSTEM  (Script de servidor)
+------------------------------------------------------------
+DONDE PONERLO: ServerScriptService -> Script (NO LocalScript)
+Nombre sugerido: PowerSystem
+ 
+Funciona junto con:
+* PowerClient (LocalScript en StarterPlayer > StarterPlayerScripts)
+ 
+Puño astral, Cadenas del Abismo y Tormenta de Rayos.
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local CollectionService = game:GetService("CollectionService")
+local Terrain = Workspace.Terrain
+
+----------------------------------------------------------------------
+-- REMOTES
+----------------------------------------------------------------------
+local remotes = RS:FindFirstChild("PowerRemotes") or Instance.new("Folder")
+remotes.Name = "PowerRemotes"
+remotes.Parent = RS
+
+local function remote(name)
+	local r = remotes:FindFirstChild(name)
+	if not r then
+		r = Instance.new("RemoteEvent")
+		r.Name = name
+		r.Parent = remotes
+	end
+	return r
+end
+
+local SelectPower = remote("SelectPower") -- cliente -> servidor
+local UseAbility = remote("UseAbility") -- cliente -> servidor
+local FX = remote("FX") -- servidor -> todos los clientes
+local CooldownEvt = remote("Cooldown") -- servidor -> cliente
+local StateEvt = remote("State") -- servidor -> cliente
+
+----------------------------------------------------------------------
+-- UTILIDADES
+----------------------------------------------------------------------
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Include
+
+local function refreshFloor()
+	local world = Workspace:FindFirstChild("EpicBattlefield")
+	local paths = world and world:FindFirstChild("Walkways")
+	groundParams.FilterDescendantsInstances = paths and { Terrain, paths } or { Terrain }
+end
+refreshFloor()
+Workspace:GetAttributeChangedSignal("BattlefieldReady"):Connect(refreshFloor)
+
+local function groundY(x, z, fromY)
+	local r = Workspace:Raycast(Vector3.new(x, fromY or 500, z), Vector3.new(0, -1200, 0), groundParams)
+	return r and r.Position.Y or 0
+end
+
+local function aliveParts(model)
+	if not model or not model.Parent then
+		return nil
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local root = model:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then
+		return hum, root
+	end
+	return nil
+end
+
+local function allTargets(exclude)
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local ch = plr.Character
+		if ch and ch ~= exclude and plr:GetAttribute("Power") then
+			table.insert(list, ch)
+		end
+	end
+	for _, m in ipairs(CollectionService:GetTagged("PowerTarget")) do
+		if m ~= exclude then
+			table.insert(list, m)
+		end
+	end
+	return list
+end
+
+-- devuelve modelos vivos dentro de un radio, ordenados por cercania
+local function targetsInRadius(exclude, origin, radius, max)
+	local found = {}
+	for _, m in ipairs(allTargets(exclude)) do
+		local hum, root = aliveParts(m)
+		if hum and (m:GetAttribute("Held") or 0) == 0 then
+			local d = (root.Position - origin).Magnitude
+			if d <= radius then
+				table.insert(found, { model = m, dist = d })
+			end
+		end
+	end
+	table.sort(found, function(a, b)
+		return a.dist < b.dist
+	end)
+	local out = {}
+	for i, f in ipairs(found) do
+		if max and i > max then
+			break
+		end
+		table.insert(out, f.model)
+	end
+	return out
+end
+
+-- mejor objetivo delante del jugador
+local function bestTargetInFront(char, root, maxDist, minDot)
+	local look = root.CFrame.LookVector
+	local best, bestScore
+	for _, m in ipairs(allTargets(char)) do
+		local hum, r = aliveParts(m)
+		if hum and (m:GetAttribute("Held") or 0) == 0 then
+			local d = r.Position - root.Position
+			local dist = d.Magnitude
+			if dist > 1 and dist <= maxDist then
+				local dot = d.Unit:Dot(look)
+				if dot >= minDot then
+					local score = dist * (2 - dot)
+					if not bestScore or score < bestScore then
+						best, bestScore = m, score
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- inmoviliza a un modelo (anclado + flojo). Se puede apilar.
+local function hold(model)
+	local hum, root = aliveParts(model)
+	if not hum then
+		return false
+	end
+	model:SetAttribute("Held", (model:GetAttribute("Held") or 0) + 1)
+	root.Anchored = true
+	hum.PlatformStand = true
+	return true
+end
+
+local function release(model)
+	if not model then
+		return
+	end
+	local n = math.max((model:GetAttribute("Held") or 1) - 1, 0)
+	model:SetAttribute("Held", n)
+	if n == 0 then
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local root = model:FindFirstChild("HumanoidRootPart")
+		if root then
+			root.Anchored = false
+		end
+		if hum then
+			hum.PlatformStand = false
+		end
+	end
+end
+
+local function damage(model, amount)
+	local hum = model and model:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		hum:TakeDamage(amount)
+	end
+end
+
+local function easeOut(a)
+	return 1 - (1 - a) * (1 - a)
+end
+
+-- mueve el root anclado de un modelo hasta toCF
+local function tweenRoot(model, toCF, t)
+	local hum, root = aliveParts(model)
+	if not hum then
+		return false
+	end
+	local from = root.CFrame
+	local start = os.clock()
+	while true do
+		hum, root = aliveParts(model)
+		if not hum then
+			return false
+		end
+		local a = (os.clock() - start) / t
+		if a >= 1 then
+			break
+		end
+		root.CFrame = from:Lerp(toCF, easeOut(a))
+		RunService.Heartbeat:Wait()
+	end
+	root.CFrame = toCF
+	return true
+end
+
+local slows = setmetatable({}, { __mode = "k" })
+local function slow(model, speed, dur)
+	local hum = model and model:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		return
+	end
+	local tag = { was = slows[hum] and slows[hum].was or hum.WalkSpeed }
+	slows[hum] = tag
+	hum.WalkSpeed = math.min(tag.was, speed)
+	task.delay(dur, function()
+		if slows[hum] == tag then
+			if hum.Parent and hum.WalkSpeed == math.min(tag.was, speed) then
+				hum.WalkSpeed = tag.was
+			end
+			slows[hum] = nil
+		end
+	end)
+end
+local function fx(kind, payload)
+	FX:FireAllClients(kind, payload)
+end
+
+local function flatGround(pos)
+	return Vector3.new(pos.X, groundY(pos.X, pos.Z, pos.Y + 60), pos.Z)
+end
+
+----------------------------------------------------------------------
+-- HABILIDAD 1: CADENA ATRAPADORA
+-- La cadena sale del cuerpo, atrapa a un enemigo, lo levanta en el aire,
+-- lo aprieta y lo estrella contra el suelo.
+----------------------------------------------------------------------
+local function ability1(plr, char)
+	local hum, root = aliveParts(char)
+	if not hum then
+		return
+	end
+	local target = bestTargetInFront(char, root, 90, 0.2)
+	if not target then
+		fx("Miss", { caster = char, point = root.Position + root.CFrame.LookVector * 65 })
+		return 2.5 -- cooldown corto si falla
+	end
+
+	local REACH, LIFT, SQUEEZE, SLAM = 0.55, 0.8, 2.4, 0.14
+	fx("Grab", { caster = char, target = target, reach = REACH, lift = LIFT, squeeze = SQUEEZE, slam = SLAM })
+	slow(char, 4, REACH + LIFT + SQUEEZE + 1)
+	task.wait(REACH)
+
+	if not hold(target) then
+		return
+	end
+	local ok, err = pcall(function()
+		local cHum, cRoot = aliveParts(char)
+		if not cHum then
+			return
+		end
+		local function holdPos()
+			return (cRoot.CFrame * CFrame.new(0, 11, -9)).Position
+		end
+		-- levantar
+		if not tweenRoot(target, CFrame.lookAt(holdPos(), cRoot.Position), LIFT) then
+			return
+		end
+		-- apretar
+		local t0, last = os.clock(), os.clock()
+		while os.clock() - t0 < SQUEEZE do
+			local tHum, tRoot = aliveParts(target)
+			if not tHum or not aliveParts(char) then
+				break
+			end
+			local base = CFrame.lookAt(holdPos(), cRoot.Position)
+			local shake = Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 0.9
+			tRoot.CFrame = base + shake
+			if os.clock() - last >= 0.3 then
+				last = os.clock()
+				damage(target, 6)
+				fx("Hit", { pos = tRoot.Position, size = 0.7 })
+			end
+			RunService.Heartbeat:Wait()
+		end
+		-- estrellar contra el suelo
+		local tHum, tRoot = aliveParts(target)
+		if tHum then
+			local p = tRoot.Position
+			local gy = groundY(p.X, p.Z, p.Y + 30)
+			if tweenRoot(target, CFrame.new(p.X, gy + 3, p.Z) * CFrame.Angles(math.rad(90), 0, 0), SLAM) then
+				damage(target, 30)
+				fx("Slam", { pos = Vector3.new(p.X, gy, p.Z), size = 1 })
+			end
+			task.wait(0.55)
+		end
+	end)
+	release(target)
+	if not ok then
+		warn("[Poderes] Grab: " .. tostring(err))
+	end
+end
+
+----------------------------------------------------------------------
+-- HABILIDAD 2: TORMENTA DE CADENAS
+-- Decenas de cadenas revientan el suelo alrededor y encadenan a todos.
+----------------------------------------------------------------------
+local function ability2(plr, char)
+	local hum, root = aliveParts(char)
+	if not hum then
+		return
+	end
+	local origin = flatGround(root.Position)
+	local RADIUS = 62
+	local targets = targetsInRadius(char, root.Position, RADIUS, 8)
+	local DELAY, HOLD = 0.5, 3.0
+	fx("Storm", { caster = char, origin = origin, radius = RADIUS, targets = targets, delay = DELAY, hold = HOLD })
+	task.wait(DELAY + 0.1)
+
+	for i, m in ipairs(targets) do
+		task.spawn(function()
+			task.wait((i - 1) * 0.07)
+			if not hold(m) then
+				return
+			end
+			pcall(function()
+				local _, r = aliveParts(m)
+				if r then
+					tweenRoot(m, r.CFrame + Vector3.new(0, 4, 0), 0.25)
+				end
+				for _ = 1, 5 do
+					task.wait(0.5)
+					local h, rr = aliveParts(m)
+					if not h then
+						break
+					end
+					damage(m, 7)
+					fx("Hit", { pos = rr.Position, size = 0.6 })
+				end
+				local h, rr = aliveParts(m)
+				if h then
+					damage(m, 22)
+					fx("Burst", { pos = rr.Position, size = 1.2 })
+				end
+			end)
+			release(m)
+		end)
+	end
+	task.wait(HOLD)
+end
+
+----------------------------------------------------------------------
+-- HABILIDAD 3: LATIGO CIRCULAR
+-- Un anillo de cadenas gira alrededor tuyo y lanza lejos a quien toque.
+----------------------------------------------------------------------
+local function ability3(plr, char)
+	local hum, root = aliveParts(char)
+	if not hum then
+		return
+	end
+	local DURATION, RADIUS, TICK = 2.4, 28, 0.3
+	fx("Whip", { caster = char, duration = DURATION, radius = RADIUS })
+	slow(char, 9, DURATION + 0.3)
+	local t0 = os.clock()
+	while os.clock() - t0 < DURATION do
+		local cHum, cRoot = aliveParts(char)
+		if not cHum then
+			break
+		end
+		for _, m in ipairs(targetsInRadius(char, cRoot.Position, RADIUS, 10)) do
+			task.spawn(function()
+				if not hold(m) then
+					return
+				end
+				pcall(function()
+					local _, r = aliveParts(m)
+					if not r then
+						return
+					end
+					local dir = (r.Position - cRoot.Position) * Vector3.new(1, 0, 1)
+					dir = dir.Magnitude > 0.1 and dir.Unit or cRoot.CFrame.LookVector
+					damage(m, 11)
+					fx("Hit", { pos = r.Position, size = 0.9 })
+					local np = r.Position + dir * 14
+					local gy = groundY(np.X, np.Z, np.Y + 40)
+					np = Vector3.new(np.X, math.max(np.Y + 2, gy + 3), np.Z)
+					tweenRoot(m, CFrame.lookAt(np, np + dir), 0.22)
+				end)
+				release(m)
+			end)
+		end
+		task.wait(TICK)
+	end
+end
+
+----------------------------------------------------------------------
+-- HABILIDAD 4: PRISION DEL ABISMO (definitiva)
+-- Cadenas colosales caen del cielo, forman una jaula y trituran.
+----------------------------------------------------------------------
+local function ability4(plr, char)
+	local hum, root = aliveParts(char)
+	if not hum then
+		return
+	end
+	local main = bestTargetInFront(char, root, 110, 0.15)
+	local center
+	if main then
+		local _, mr = aliveParts(main)
+		center = flatGround(mr.Position)
+	else
+		center = flatGround(root.Position + root.CFrame.LookVector * 45)
+	end
+	local targets = targetsInRadius(char, center, 40, 4)
+	local FALL, HOLD = 0.95, 4.0
+	fx("Prison", { caster = char, center = center, targets = targets, fall = FALL, hold = HOLD })
+	slow(char, 6, FALL + HOLD)
+	task.wait(FALL)
+
+	for _, m in ipairs(targets) do
+		task.spawn(function()
+			if not hold(m) then
+				return
+			end
+			pcall(function()
+				local _, r = aliveParts(m)
+				if not r then
+					return
+				end
+				local up = CFrame.new(r.Position.X, r.Position.Y + 9, r.Position.Z)
+				tweenRoot(m, up, 0.6)
+				local t0, last = os.clock(), os.clock()
+				while os.clock() - t0 < HOLD - 0.8 do
+					local h, rr = aliveParts(m)
+					if not h then
+						break
+					end
+					rr.CFrame = up * CFrame.Angles(0, (os.clock() - t0) * 2.2, 0)
+						+ Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 0.7
+					if os.clock() - last >= 0.4 then
+						last = os.clock()
+						damage(m, 9)
+						fx("Hit", { pos = rr.Position, size = 0.8 })
+					end
+					RunService.Heartbeat:Wait()
+				end
+				local h, rr = aliveParts(m)
+				if h then
+					damage(m, 45)
+					fx("Burst", { pos = rr.Position, size = 1.8 })
+				end
+			end)
+			release(m)
+		end)
+	end
+	task.wait(HOLD - 0.4)
+	fx("Burst", { pos = center + Vector3.new(0, 6, 0), size = 3 })
+	fx("Slam", { pos = center, size = 2.4 })
+end
+
+----------------------------------------------------------------------
+-- DEFINICION DE PODERES
+----------------------------------------------------------------------
+-- TORMENTA DE RAYOS. El cliente sólo solicita una ranura. Las coordenadas, blancos y tiempos los fija el servidor.
+local V, up = Vector3.new, Vector3.yAxis
+local function active(plr, char)
+	return plr.Character == char and aliveParts(char) ~= nil and (char:GetAttribute("Held") or 0) == 0
+end
+local function solidRay()
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Include
+	rp.FilterDescendantsInstances = { Terrain, Workspace:FindFirstChild("EpicBattlefield") }
+	rp.IgnoreWater = true
+	rp.RespectCanCollide = true
+	return rp
+end
+local function visible(a, b)
+	return (b - a).Magnitude < 0.1 or not Workspace:Raycast(a, b - a, solidRay())
+end
+local function forward(root)
+	local v = root.CFrame.LookVector * V(1, 0, 1)
+	return v.Magnitude > 0.01 and v.Unit or V(0, 0, -1)
+end
+local function aim(char, root, range, default)
+	local from, dir = root.Position, forward(root)
+	local best, lowest = nil, math.huge
+	for _, m in ipairs(targetsInRadius(char, from, range)) do
+		local _, r = aliveParts(m)
+		if r then
+			local delta = r.Position - from
+			local dot = delta.Magnitude > 1 and delta.Unit:Dot(dir) or 0
+			local score = (1 - dot) * 125 + delta.Magnitude
+			if dot >= 0.5 and score < lowest and visible(from, r.Position) then
+				best, lowest = m, score
+			end
+		end
+	end
+	if best then
+		return best, best.HumanoidRootPart.Position
+	end
+	local obstacle = Workspace:Raycast(from, dir * default, solidRay())
+	return nil, obstacle and (obstacle.Position - dir * 0.8) or from + dir * default
+end
+local function stormFX(kind, plr, char, pos, fields)
+	fields.pos, fields.caster, fields.owner = pos, char, plr.UserId
+	fields.stamp = Workspace:GetServerTimeNow()
+	for _, listener in ipairs(Players:GetPlayers()) do
+		local body = listener.Character
+		local r = body and body:FindFirstChild("HumanoidRootPart")
+		if listener == plr or (r and (r.Position - pos).Magnitude < 380 and listener:GetAttribute("Power")) then
+			FX:FireClient(listener, kind, fields)
+		end
+	end
+end
+-- La carga se acumula en el blanco. Cualquier usuario del rayo puede detonarla.
+local charged = setmetatable({}, { __mode = "k" })
+local function ionize(m)
+	if m:FindFirstChildOfClass("ForceField") then
+		return
+	end
+	charged[m] = Workspace:GetServerTimeNow() + 5
+	m:SetAttribute("IonUntil", charged[m])
+end
+local function overload(m)
+	if (charged[m] or 0) <= Workspace:GetServerTimeNow() then
+		return 0
+	end
+	charged[m] = nil
+	m:SetAttribute("IonUntil", nil)
+	return 12
+end
+local function spark(plr, char)
+	local _, root = aliveParts(char)
+	if not root then
+		return
+	end
+	stormFX("Charge", plr, char, root.Position, { slot = 1, duration = 0.23 })
+	task.wait(0.23)
+	if not active(plr, char) then
+		return
+	end
+	local target, point = aim(char, root, 95, 74)
+	local origin = root.Position
+	local visited = {}
+	for step, amount in ipairs({ 32, 22, 14 }) do
+		if not active(plr, char) then
+			break
+		end
+		local _, r = aliveParts(target)
+		local range = step == 1 and 95 or 33
+		if r then
+			point = r.Position
+		end
+		if (point - origin).Magnitude > range or not visible(origin, point) then
+			break
+		end
+		stormFX("Arc", plr, char, point, { origin = origin, hop = step, target = target, ion = true })
+		if not r then
+			return 1.5
+		end
+		ionize(target)
+		damage(target, amount)
+		visited[target] = true
+		origin = point
+		if step == 3 then
+			break
+		end
+		task.wait(0.095)
+		target = nil
+		for _, candidate in ipairs(targetsInRadius(char, origin, 33)) do
+			local _, cr = aliveParts(candidate)
+			if cr and not visited[candidate] and visible(origin, cr.Position) then
+				target = candidate
+				break
+			end
+		end
+		if not target then
+			break
+		end
+	end
+end
+local function stepOfLight(plr, char)
+	local hum, root = aliveParts(char)
+	if not hum or root.Anchored or hum.Sit then
+		return 1
+	end
+	local start, dir = root.Position, forward(root)
+	local rp = solidRay()
+	local ground = Workspace:Raycast(start, -up * 8, rp)
+	if not ground then
+		return 0.45
+	end
+	local clearance = math.clamp(start.Y - ground.Position.Y, 2.6, 5.5)
+	local points = { start }
+	local last = start
+	-- Prueba cada tramo con el volumen del cuerpo, también en los escalones.
+	for i = 1, 14 do
+		local xz = start + dir * (i * 3)
+		local hit = Workspace:Raycast(V(xz.X, last.Y + 3, xz.Z), -up * 13, rp)
+		if not hit or hit.Normal.Y < 0.63 then
+			break
+		end
+		local dest = hit.Position + up * clearance
+		if math.abs(dest.Y - last.Y) > 2 then
+			break
+		end
+		local box = CFrame.lookAt(last + up * 0.83, last + up * 0.83 + dir)
+		if Workspace:Blockcast(box, V(3.1, 3.45, 2.3), dest - last, rp) then
+			break
+		end
+		table.insert(points, dest)
+		last = dest
+	end
+	if #points < 2 then
+		return 0.55
+	end
+	local duration = 0.08 + (#points - 1) * 0.012
+	local hitList = {}
+	root.Anchored = true
+	local ok, err = pcall(function()
+		stormFX("FlashStep", plr, char, start, { path = points, duration = duration })
+		local t0 = os.clock()
+		repeat
+			if not active(plr, char) then
+				break
+			end
+			local phase = math.min(1, (os.clock() - t0) / duration)
+			local f = phase * (#points - 1)
+			local index = math.min(#points - 1, math.floor(f) + 1)
+			local dest = points[index]:Lerp(points[index + 1], f - index + 1)
+			root.CFrame = CFrame.lookAt(dest, dest + dir)
+			for _, m in ipairs(targetsInRadius(char, dest, 7)) do
+				local _, r = aliveParts(m)
+				if r and not hitList[m] and visible(dest, r.Position) then
+					hitList[m] = true
+					ionize(m)
+					damage(m, 24)
+					stormFX("Arc", plr, char, r.Position, { origin = dest, target = m, hop = 2, ion = true })
+				end
+			end
+			if phase >= 1 then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		until false
+	end)
+	if root.Parent and (char:GetAttribute("Held") or 0) == 0 then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
+	if not ok then
+		error(err)
+	end
+end
+local function discharge(plr, char, ultimate)
+	local _, root = aliveParts(char)
+	if not root then
+		return
+	end
+	local delay = ultimate and 1.85 or 0.56
+	local radius = ultimate and 40 or 29
+	local point = root.Position
+	if ultimate then
+		local _, to = aim(char, root, 108, 56)
+		point = to
+	end
+	local floor = Workspace:Raycast(point + up * 0.5, -up * 38, solidRay())
+	if not floor or floor.Normal.Y < 0.48 then
+		return 0.6
+	end
+	local center = floor.Position
+	if not visible(root.Position, center + up * 2.6) then
+		return 0.6
+	end
+	stormFX("Charge", plr, char, center, { slot = ultimate and 4 or 3, duration = delay, radius = radius })
+	slow(char, ultimate and 5 or 8, delay)
+	task.wait(delay)
+	if not active(plr, char) then
+		return
+	end
+	local hits, primed, echo = {}, {}, {}
+	if (root.Position - center).Magnitude > 125 or not visible(root.Position, center + up * 2.6) then
+		return
+	end
+	for _, m in ipairs(targetsInRadius(char, center, radius)) do
+		local _, r = aliveParts(m)
+		if r and visible(center + up * 3, r.Position) then
+			local pos = r.Position
+			local delta = (pos - center) * V(1, 0, 1)
+			local dir = delta.Magnitude > 0.1 and delta.Unit or forward(root)
+			local extra = overload(m)
+			if extra > 0 then
+				table.insert(primed, pos)
+			end
+			local power = ultimate and (delta.Magnitude < 14 and 65 or 49) or 31
+			damage(m, power + extra)
+			if ultimate then
+				table.insert(echo, m)
+			end
+			if not r.Anchored and r.Parent then
+				r:ApplyImpulse((dir * (ultimate and 8 or 49) + up * (ultimate and 26 or 21)) * r.AssemblyMass)
+			end
+			table.insert(hits, pos)
+			if #hits >= 10 then
+				break
+			end
+		end
+	end
+	stormFX("Strike", plr, char, center, { ultimate = ultimate, hits = hits, radius = radius, primed = primed })
+	if ultimate then
+		task.wait(0.38)
+		if not active(plr, char) then
+			return
+		end
+		local returns = {}
+		for _, target in ipairs(echo) do
+			local _, r = aliveParts(target)
+			if
+				r
+				and not r.Anchored
+				and (r.Position - center).Magnitude <= radius + 3
+				and visible(center + up * 3, r.Position)
+			then
+				local d = (r.Position - center) * V(1, 0, 1)
+				local push = d.Magnitude > 0.1 and d.Unit or forward(root)
+				table.insert(returns, r.Position)
+				damage(target, 29)
+				if r.Parent and not r.Anchored then
+					r:ApplyImpulse((push * 39 + up * 35) * r.AssemblyMass)
+				end
+			end
+		end
+		stormFX("SkyReturn", plr, char, center, { hits = returns, radius = radius })
+	end
+end
+local function ionPulse(plr, char)
+	discharge(plr, char, false)
+end
+local function judgement(plr, char)
+	discharge(plr, char, true)
+end
+
+-- Puño Astral. El cliente solo envía el índice de técnica.
+local combo = setmetatable({}, { __mode = "k" })
+local function powerOn(char)
+	return (char:GetAttribute("PulseUntil") or 0) > Workspace:GetServerTimeNow()
+end
+local function combatEvent(kind, plr, char, pos, slot, fields)
+	fields.slot, fields.boost = slot, powerOn(char)
+	stormFX(kind, plr, char, pos, fields)
+end
+local function hitArc(plr, char, slot, center, dir, range, cone, amount, push, rise, beat, heavy)
+	if not active(plr, char) then
+		return
+	end
+	local contacts, reactions = {}, {}
+	local seen = {}
+	for _, m in ipairs(targetsInRadius(char, center, range)) do
+		local _, r = aliveParts(m)
+		if not r or seen[m] or r.Anchored then
+			continue
+		end
+		local dx = (r.Position - center) * V(1, 0, 1)
+		local outward = dx.Magnitude > 0.1 and dx.Unit or dir
+		if outward:Dot(dir) < cone or not visible(center, r.Position) then
+			continue
+		end
+		local before = r.Position
+		local str = math.floor(amount * (powerOn(char) and slot ~= 1 and 1.2 or 1) + 0.5)
+		damage(m, str)
+		seen[m] = true
+		if r.Parent and not r.Anchored and (push ~= 0 or rise ~= 0) then
+			r:ApplyImpulse((outward * push + up * rise) * r.AssemblyMass)
+		end
+		table.insert(contacts, before)
+		table.insert(reactions, m)
+		if #contacts >= (slot == 7 and 2 or 10) then
+			break
+		end
+	end
+	combatEvent(
+		"PulseHit",
+		plr,
+		char,
+		center,
+		slot,
+		{ dir = dir, contacts = contacts, reactions = reactions, beat = beat, heavy = heavy, radius = range }
+	)
+end
+local function stance(plr, char)
+	local _, r = aliveParts(char)
+	if not r then
+		return
+	end
+	combatEvent("PulseMove", plr, char, r.Position, 1, { dir = forward(r), duration = 1.49 })
+	task.wait(0.36)
+	if not active(plr, char) then
+		return
+	end
+	char:SetAttribute("PulseUntil", Workspace:GetServerTimeNow() + 10)
+	combatEvent("PulseSeal", plr, char, r.Position, 1, { duration = 10 })
+	hitArc(plr, char, 1, r.Position, forward(r), 21, -1, 12, 5, 3, 1, false)
+	task.wait(0.2)
+end
+local function air(plr, char)
+	local _, r = aliveParts(char)
+	if not r then
+		return
+	end
+	local _, point = aim(char, r, 95, 81)
+	local delta = point - r.Position
+	local dir = delta.Magnitude > 0.1 and delta.Unit or forward(r)
+	local travel = math.max(0.06, delta.Magnitude / 173)
+	combatEvent("PulseMove", plr, char, r.Position, 2, { dir = dir, duration = 0.52, to = point, travel = travel })
+	task.wait(0.19 + travel)
+	if not active(plr, char) then
+		return
+	end
+	hitArc(plr, char, 2, point, dir, 9, -1, 26, 22, 7, 1, true)
+	task.wait(0.12)
+end
+-- Validar el trayecto completo antes de tomar el control del cuerpo. El desplazamiento
+-- sigue el suelo y la parábola también comprueba el techo.
+local function pathFor(root, dir, distance, lift)
+	local origin = root.Position
+	local rp = solidRay()
+	local floor = Workspace:Raycast(origin, -up * 8, rp)
+	if not floor then
+		return nil
+	end
+	local height = math.clamp(origin.Y - floor.Position.Y, 2.45, 5.5)
+	local flat = { origin }
+	local n = math.max(1, math.ceil(distance / 2.25))
+	local last = origin
+	for i = 1, n do
+		local x = origin + dir * (distance * i / n)
+		local g = Workspace:Raycast(V(x.X, last.Y + 2.6, x.Z), -up * 12, rp)
+		if not g or g.Normal.Y < 0.68 then
+			break
+		end
+		local nextPos = g.Position + up * height
+		if math.abs(nextPos.Y - last.Y) > 1.8 then
+			break
+		end
+		if
+			(nextPos - last).Magnitude > 0.001
+			and Workspace:Blockcast(CFrame.new(last + up * 0.52), V(3, 3.4, 2.6), nextPos - last, rp)
+		then
+			break
+		end
+		table.insert(flat, nextPos)
+		last = nextPos
+	end
+	if lift == 0 then
+		return flat
+	end
+	-- Un salto vertical sigue siendo posible a distancia corta.
+	local arc = { origin }
+	local finish = flat[#flat]
+	for i = 1, 16 do
+		local t = i / 16
+		local to = origin:Lerp(finish, t) + up * lift * 4 * t * (1 - t)
+		local prev = arc[#arc]
+		if
+			(to - prev).Magnitude > 0.001
+			and Workspace:Blockcast(CFrame.new(prev + up * 0.5), V(3, 4.2, 2.8), to - prev, rp)
+		then
+			return nil
+		end
+		table.insert(arc, to)
+	end
+	return arc
+end
+local function travelPath(plr, char, root, points, dir, time)
+	if not active(plr, char) or root.Anchored then
+		return false
+	end
+	local start = os.clock()
+	root.Anchored = true
+	local ok, result = pcall(function()
+		repeat
+			if not active(plr, char) then
+				return false
+			end
+			local k = math.clamp((os.clock() - start) / time, 0, 1)
+			local step = k * (#points - 1)
+			local i = math.min(#points - 1, math.floor(step) + 1)
+			local pos = points[i]:Lerp(points[i + 1], step - i + 1)
+			root.CFrame = CFrame.lookAt(pos, pos + dir)
+			if k >= 1 then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		until false
+		return true
+	end)
+	if root.Parent and (char:GetAttribute("Held") or 0) == 0 then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+	if not ok then
+		error(result)
+	end
+	return result
+end
+local function advance(plr, char, jump)
+	local hum, root = aliveParts(char)
+	if not hum or hum.Sit or root.Anchored then
+		return 0.4
+	end
+	local slot = jump and 5 or 3
+	local victim, p = aim(char, root, jump and 33 or 43, jump and 25 or 17)
+	local delta = (p - root.Position) * V(1, 0, 1)
+	local dir = delta.Magnitude > 0.01 and delta.Unit or forward(root)
+	local dist = math.clamp(delta.Magnitude - (victim and (jump and 3 or 4.4) or 0), 0, jump and 27 or 38)
+	local path = pathFor(root, dir, dist, jump and 10.6 or 0)
+	if not path then
+		return 0.6
+	end
+	local travel = jump and 0.61 or 0.19
+	if #path == 1 then
+		table.insert(path, path[1])
+	end
+	combatEvent(
+		"PulseMove",
+		plr,
+		char,
+		root.Position,
+		slot,
+		{ dir = dir, to = path[#path], duration = jump and 0.94 or 1.29, travel = travel }
+	)
+	if not travelPath(plr, char, root, path, dir, travel) then
+		return
+	end
+	if jump then
+		hitArc(plr, char, 5, root.Position, dir, 18, -1, 46, 28, 36, 1, true)
+		task.wait(0.32)
+	else
+		slow(char, 5, 1.03)
+		for i = 1, 7 do
+			task.wait(i == 7 and 0.22 or 0.108)
+			if not active(plr, char) then
+				return
+			end
+			hitArc(
+				plr,
+				char,
+				3,
+				root.Position,
+				dir,
+				i == 7 and 14 or 11,
+				0.06,
+				i == 7 and 17 or 4,
+				i == 7 and 43 or 0,
+				i == 7 and 16 or 0,
+				i,
+				i == 7
+			)
+		end
+		task.wait(0.23)
+	end
+end
+local function volley(plr, char)
+	return advance(plr, char, false)
+end
+local function comet(plr, char)
+	return advance(plr, char, true)
+end
+local function crescent(plr, char)
+	local _, root = aliveParts(char)
+	if not root then
+		return
+	end
+	local dir = forward(root)
+	combatEvent("PulseMove", plr, char, root.Position, 4, { dir = dir, duration = 0.98 })
+	slow(char, 6, 0.98)
+	task.wait(0.26)
+	if not active(plr, char) then
+		return
+	end
+	hitArc(plr, char, 4, root.Position, dir, 13, -1, 15, 0, 6, 1, false)
+	task.wait(0.39)
+	if not active(plr, char) then
+		return
+	end
+	hitArc(plr, char, 4, root.Position, dir, 15, -1, 19, 30, 32, 2, true)
+	task.wait(0.33)
+end
+local function zenith(plr, char)
+	local _, root = aliveParts(char)
+	if not root then
+		return
+	end
+	local origin, dir = root.Position, forward(root)
+	combatEvent("PulseMove", plr, char, origin, 6, { dir = dir, duration = 2.6, radius = 36 })
+	slow(char, 2, 2.25)
+	task.wait(1.06)
+	for i = 1, 4 do
+		if not active(plr, char) then
+			return
+		end
+		local finish = i == 4
+		hitArc(plr, char, 6, origin, dir, 36, -1, finish and 52 or 8, finish and 46 or 0, finish and 34 or 0, i, finish)
+		task.wait(i == 3 and 0.5 or finish and 0.56 or 0.235)
+	end
+end
+local function basic(plr, char)
+	local _, r = aliveParts(char)
+	if not r then
+		return
+	end
+	local state = combo[char]
+	local now = os.clock()
+	local i = state and now - state.time < 1.05 and state.beat % 3 + 1 or 1
+	combo[char] = { time = now, beat = i }
+	local dir = forward(r)
+	combatEvent("PulseMove", plr, char, r.Position, 7, { duration = i == 3 and 0.42 or 0.28, beat = i, dir = dir })
+	task.wait(i == 3 and 0.17 or 0.116)
+	if not active(plr, char) then
+		return
+	end
+	hitArc(
+		plr,
+		char,
+		7,
+		r.Position,
+		dir,
+		8,
+		0.18,
+		i == 3 and 13 or i + 6,
+		i == 3 and 25 or 0,
+		i == 3 and 12 or 0,
+		i,
+		i == 3
+	)
+	task.wait(i == 3 and 0.25 or 0.14)
+end
+
+-- Marea negra. Una segunda pulsación sólo confirma el lanzamiento.
+-- El cliente no envía personajes, daño, direcciones ni posiciones.
+local follow = {}
+local immunity = setmetatable({}, { __mode = "k" })
+local abyssSerial = 0
+local function tide(plr, char, slot)
+	local h, root = aliveParts(char)
+	if not h or root.Anchored or h.Sit then
+		return 0.45
+	end
+	local huge, hook, sweep = slot == 4, slot == 1, slot == 2
+	local reach = ({ 62, 22, 38, 34 })[slot]
+	local delay = ({ 0.32, 0.21, 0.45, 1.08 })[slot]
+	local start, dir = root.Position, forward(root)
+	local params = solidRay()
+	local serial = abyssSerial + 1
+	abyssSerial = serial
+	local function emit(kind, at, fields)
+		fields.id = serial
+		fields.slot = slot
+		stormFX(kind, plr, char, at, fields)
+	end
+	local function ready()
+		return active(plr, char) and root.Parent and not root.Anchored and (root.Position - start).Magnitude < 16
+	end
+	local function valid(m, range, angle)
+		local hum, r = aliveParts(m)
+		if
+			not hum
+			or hum.Sit
+			or r.Anchored
+			or hum.PlatformStand
+			or (m:GetAttribute("Held") or 0) > 0
+			or m:FindFirstChildOfClass("ForceField")
+			or not sweep and (immunity[m] or 0) > os.clock()
+		then
+			return
+		end
+		local delta = r.Position - start
+		local flat = delta * V(1, 0, 1)
+		local dot = flat.Magnitude < 0.1 and 1 or flat.Unit:Dot(dir)
+		if
+			delta.Magnitude > range
+			or dot < angle
+			or math.abs(delta.Y) > (hook and 23 or 12)
+			or not visible(start, r.Position)
+			or not visible(root.Position, r.Position)
+		then
+			return
+		end
+		return r, delta.Magnitude + 82 * (1 - dot)
+	end
+	local locked, lowest, mark = nil, math.huge, nil
+	if hook then
+		for _, m in ipairs(targetsInRadius(char, start, reach)) do
+			local r, score = valid(m, reach, 0.53)
+			if r and score < lowest then
+				locked, lowest, mark = m, score, r.Position
+			end
+		end
+		if not locked then
+			local wall = Workspace:Raycast(start, dir * reach, params)
+			mark = wall and wall.Position or start + dir * reach
+		end
+	end
+	local floor = Workspace:Raycast(start, -up * 13, params)
+	local base = floor and floor.Position or start - up * 3
+	emit("TideRise", start, { dir = dir, base = base, reach = reach, delay = delay, target = locked, mark = mark })
+	slow(char, huge and 3 or sweep and 9 or 5, delay + (sweep and 0.29 or 0.04))
+	local records = {}
+	local ticket
+	local function drop(rec)
+		if rec.free then
+			return
+		end
+		rec.free = true
+		local r = rec.root
+		if r.Parent then
+			r.CFrame = CFrame.lookAt(r.Position, r.Position + rec.face)
+			r.AssemblyAngularVelocity = Vector3.zero
+			r.AssemblyLinearVelocity = Vector3.zero
+		end
+		release(rec.m)
+		immunity[rec.m] = os.clock() + 1.35
+		if r.Parent and not r.Anchored and CollectionService:HasTag(rec.m, "PowerTarget") then
+			pcall(function()
+				r:SetNetworkOwner(nil)
+			end)
+		end
+	end
+	local function combat()
+		task.wait(delay)
+		if not ready() then
+			return
+		end
+		if sweep then
+			for beat = 1, 2 do
+				if not ready() then
+					break
+				end
+				local contacts = {}
+				local seen = {}
+				for _, m in ipairs(targetsInRadius(char, start, reach)) do
+					local r = valid(m, reach, -0.08)
+					if r and not seen[m] then
+						seen[m] = true
+						table.insert(contacts, r.Position)
+						damage(m, beat == 1 and 13 or 19)
+						if beat == 2 and r.Parent and not r.Anchored then
+							r:ApplyImpulse((dir * 34 + up * 18) * r.AssemblyMass)
+						end
+						if #contacts == 7 then
+							break
+						end
+					end
+				end
+				emit("TideBeat", start, { beat = beat, contacts = contacts, dir = dir })
+				if beat == 1 then
+					task.wait(0.27)
+				end
+			end
+			task.wait(0.11)
+			return
+		end
+		local candidates = hook and { locked } or targetsInRadius(char, start, reach)
+		local caught = {}
+		local duration = huge and 1.62 or hook and 1.72 or 0.67
+		for _, m in ipairs(candidates) do
+			local r = valid(m, reach, hook and 0.37 or -1)
+			if not r then
+				continue
+			end
+			local p = r.Position
+			local support = Workspace:Raycast(p, -up * 28, params)
+			if not support or support.Normal.Y < 0.56 then
+				continue
+			end
+			local delta = (p - start) * V(1, 0, 1)
+			local out = delta.Magnitude > 0.5 and delta.Unit or dir
+			local clearance = math.clamp(p.Y - support.Position.Y, 2.85, 4.7)
+			local rec =
+				{ m = m, root = r, origin = p, face = forward(r), out = out, gap = clearance, dist = delta.Magnitude }
+			if not hold(m) then
+				continue
+			end
+			table.insert(records, rec)
+			table.insert(caught, m)
+			if #caught >= (huge and 4 or hook and 1 or 3) then
+				break
+			end
+		end
+		if #caught == 0 then
+			if huge then
+				emit("TideBeat", base, { beat = 3, contacts = {}, dir = dir })
+			end
+			return hook and 1.35 or huge and 9 or 3
+		end
+		slow(char, huge and 3 or 5, huge and 1.54 or hook and 1.48 or 0.65)
+		emit("TideBind", start, { targets = caught, dir = dir, duration = duration })
+		local t0 = os.clock()
+		if hook then
+			ticket = { char = char, start = t0, expires = t0 + 1.48 }
+			follow[plr] = ticket
+			StateEvt:FireClient(plr, "Throw", Workspace:GetServerTimeNow() + 1.48)
+		end
+		local function moving(rec)
+			local hum, r = aliveParts(rec.m)
+			return hum
+				and r == rec.root
+				and r.Anchored
+				and (rec.m:GetAttribute("Held") or 0) == 1
+				and not rec.m:FindFirstChildOfClass("ForceField")
+		end
+		-- Barrido de un volumen corporal, sin atravesar techos, muros ni barandillas.
+		local function shift(rec, dest, roll)
+			local r = rec.root
+			local at = r.Position
+			local dv = dest - at
+			if dv.Magnitude > 0.001 then
+				local hit = Workspace:Blockcast(CFrame.new(at), V(2.35, 4.46, 2.35), dv, params)
+				if hit then
+					dest = at + dv.Unit * math.max(0, hit.Distance - 0.12)
+				end
+			end
+			r.CFrame = CFrame.lookAt(dest, dest + rec.face) * CFrame.Angles(0, 0, roll)
+		end
+		local lifted = huge and 1.34 or hook and 1.48 or duration
+		local thrown = false
+		repeat
+			if not ready() then
+				return
+			end
+			local t = os.clock() - t0
+			local count = 0
+			for i, rec in ipairs(records) do
+				if rec.free then
+					continue
+				end
+				if not moving(rec) then
+					drop(rec)
+					continue
+				end
+				count += 1
+				local u = math.clamp(t / (huge and 0.88 or hook and 0.55 or duration), 0, 1)
+				local k = u * u * (3 - 2 * u)
+				local toward = hook and math.max(0, rec.dist - 10)
+					or huge and math.max(0, rec.dist - 17) * 0.58
+					or math.max(0, rec.dist - 7)
+				local side = up:Cross(rec.out)
+				local sway = huge and 5 * math.sin(t * 3.9) or hook and 1.45 * math.sin(5 * t) or 0
+				local y = huge and 15 + 2.2 * math.sin(5 * t + i) or hook and 8 + 0.55 * math.sin(t * 6) or 0
+				local dest = rec.origin
+					- rec.out * (toward * k)
+					+ side * (sway * k)
+					+ up * (y * k + (slot == 3 and 3 * math.sin(math.pi * u) or 0))
+				shift(rec, dest, (i % 2 == 1 and 1 or -1) * k * (huge and 1.05 or 0.4))
+				if t >= 0.19 and not rec.hit then
+					rec.hit = true
+					damage(rec.m, huge and 16 or hook and 9 or 18)
+				end
+				if huge and t > 0.88 and not rec.crush then
+					rec.crush = true
+					damage(rec.m, 18)
+					emit("TideBeat", rec.root.Position, { beat = 2, contacts = { rec.root.Position }, dir = rec.out })
+				end
+			end
+			if count == 0 then
+				return
+			end
+			thrown = ticket ~= nil and ticket.confirmed == true and t >= 0.43
+			if t >= lifted or thrown then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		until false
+		if not ready() then
+			return
+		end
+		if thrown or slot == 3 then
+			for _, rec in ipairs(records) do
+				if not rec.free and moving(rec) then
+					local r = rec.root
+					local velocity = thrown and (forward(root) * 78 + up * 23) or up * 8
+					emit(
+						"TideBeat",
+						r.Position,
+						{ beat = thrown and 4 or 1, contacts = { r.Position }, dir = thrown and forward(root) or rec.out }
+					)
+					drop(rec)
+					if thrown then
+						damage(rec.m, 23)
+					else
+						slow(rec.m, 6, 1.7)
+					end
+					if r.Parent and not r.Anchored then
+						r:ApplyImpulse(velocity * r.AssemblyMass)
+					end
+				end
+			end
+			return
+		end
+		-- Caída individual. Cada punto de impacto se calcula debajo del cuerpo real.
+		for _, rec in ipairs(records) do
+			if not rec.free and moving(rec) then
+				rec.peak = rec.root.Position
+				local hit = Workspace:Raycast(rec.peak, -up * 42, params)
+				if hit and hit.Normal.Y > 0.52 then
+					rec.floor = hit.Position
+					rec.land = rec.floor + up * rec.gap
+				else
+					drop(rec)
+				end
+			end
+		end
+		local begin = os.clock()
+		repeat
+			if not ready() then
+				return
+			end
+			local u = math.min(1, (os.clock() - begin) / (huge and 0.28 or 0.24))
+			for _, rec in ipairs(records) do
+				if not rec.free and rec.land then
+					if moving(rec) then
+						shift(rec, rec.peak:Lerp(rec.land, u * u), 0.54 * (1 - u))
+					else
+						drop(rec)
+					end
+				end
+			end
+			if u >= 1 then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		until false
+		local contacts = {}
+		for _, rec in ipairs(records) do
+			if not rec.free and rec.land and moving(rec) then
+				if (rec.root.Position - rec.land).Magnitude < 1.25 then
+					table.insert(contacts, rec.floor)
+					damage(rec.m, huge and 48 or 30)
+				end
+			end
+		end
+		if #contacts > 0 then
+			emit("TideBeat", huge and base or contacts[1], { beat = 3, contacts = contacts, dir = dir })
+		end
+	end
+	local ok, result = xpcall(combat, debug.traceback)
+	if ticket then
+		follow[plr] = nil
+	end
+	for _, rec in ipairs(records) do
+		local success, err = pcall(drop, rec)
+		if not success then
+			warn("[Marea] " .. tostring(err))
+		end
+	end
+	if ticket and plr.Parent then
+		StateEvt:FireClient(plr, "Throw", 0)
+	end
+	emit("TideEnd", start, {})
+	if not ok then
+		error(result)
+	end
+	return result
+end
+local function tendril(slot)
+	return function(plr, char)
+		return tide(plr, char, slot)
+	end
+end
+
+local POWERS = {
+	Tentacles = {
+		enabled = true,
+		abilities = {
+			{ name = "Presa del abismo", cd = 8, run = tendril(1) },
+			{ name = "Filo de marea", cd = 6, run = tendril(2) },
+			{ name = "Resaca negra", cd = 12, run = tendril(3) },
+			{ name = "Corona del Leviatán", cd = 32, run = tendril(4) },
+		},
+	},
+	Astral = {
+		enabled = true,
+		abilities = {
+			{ name = "Brújula del pulso", cd = 18, run = stance },
+			{ name = "Puño de vacío", cd = 3, run = air },
+			{ name = "Ráfaga de siete", cd = 7, run = volley },
+			{ name = "Doble creciente", cd = 8, run = crescent },
+			{ name = "Caída meteórica", cd = 11, run = comet },
+			{ name = "Cielo de mil ecos", cd = 32, run = zenith },
+			{ name = "Golpe", cd = 0.30, run = basic },
+		},
+	},
+
+	Lightning = {
+		enabled = true,
+		abilities = {
+			{ name = "Arco voltaico", cd = 4, run = spark },
+			{ name = "Paso de luz", cd = 6, run = stepOfLight },
+			{ name = "Pulso iónico", cd = 10, run = ionPulse },
+			{ name = "Juicio del cielo", cd = 28, run = judgement },
+		},
+	},
+	Chains = {
+		enabled = true,
+		abilities = {
+			[1] = { name = "Cadena Atrapadora", cd = 9, run = ability1 },
+			[2] = { name = "Tormenta de Cadenas", cd = 14, run = ability2 },
+			[3] = { name = "Latigo Circular", cd = 7, run = ability3 },
+			[4] = { name = "Prision del Abismo", cd = 30, run = ability4 },
+		},
+	},
+}
+
+----------------------------------------------------------------------
+-- SELECCION Y USO
+----------------------------------------------------------------------
+local cooldowns, busy = {}, {}
+Players.PlayerAdded:Connect(function(plr)
+	cooldowns[plr] = {}
+end)
+for _, plr in ipairs(Players:GetPlayers()) do
+	cooldowns[plr] = cooldowns[plr] or {}
+end
+Players.PlayerRemoving:Connect(function(plr)
+	follow[plr] = nil
+	cooldowns[plr], busy[plr] = nil, nil
+end)
+
+SelectPower.OnServerEvent:Connect(function(plr, powerName)
+	if not Workspace:GetAttribute("BattlefieldReady") then
+		return
+	end
+	local selected = plr:GetAttribute("Power")
+	if selected then
+		if selected == powerName then
+			StateEvt:FireClient(plr, "Selected", selected)
+		end
+		return
+	end
+	local def = type(powerName) == "string" and POWERS[powerName]
+	if not def or not def.enabled then
+		StateEvt:FireClient(plr, "Denied")
+		return
+	end
+	plr:SetAttribute("Power", powerName)
+	cooldowns[plr] = {}
+	StateEvt:FireClient(plr, "Selected", powerName)
+end)
+
+UseAbility.OnServerEvent:Connect(function(plr, idx)
+	local window = follow[plr]
+	if
+		window
+		and idx == 1
+		and window.char == plr.Character
+		and os.clock() <= window.expires
+		and not window.confirmed
+	then
+		window.confirmed = true
+		return
+	end
+	if type(idx) ~= "number" or idx % 1 ~= 0 or idx < 1 or idx > 7 or busy[plr] then
+		return
+	end
+	local power = plr:GetAttribute("Power")
+	local def = power and POWERS[power]
+	local ab = def and def.abilities[idx]
+	if not ab then
+		return
+	end
+	local char = plr.Character
+	local hum = aliveParts(char)
+	if not hum or (char:GetAttribute("Held") or 0) > 0 then
+		return
+	end
+	local cds = cooldowns[plr]
+	if not cds then
+		return
+	end
+	local now = os.clock()
+	if cds[idx] and cds[idx] > now then
+		return
+	end
+	busy[plr] = true
+	cds[idx] = now + ab.cd
+	CooldownEvt:FireClient(plr, idx, ab.cd)
+
+	task.spawn(function()
+		local ok, result = xpcall(ab.run, debug.traceback, plr, char)
+		busy[plr] = nil
+		if not cooldowns[plr] then
+			return
+		end
+		if not ok then
+			warn("[Poderes] Error en habilidad " .. idx .. ": " .. tostring(result))
+			cds[idx] = nil
+			CooldownEvt:FireClient(plr, idx, 0)
+		elseif type(result) == "number" and cooldowns[plr] then
+			cds[idx] = os.clock() + result
+			CooldownEvt:FireClient(plr, idx, result)
+		end
+	end)
+end)
+
+----------------------------------------------------------------------
+-- GUARDIANES DE JADE
+----------------------------------------------------------------------
+-- Guardianes locales sin dependencias de catálogo. El torso y la cabeza van unidos por Neck.
+local spots = {
+	Vector2.new(-15, 147),
+	Vector2.new(0, 139),
+	Vector2.new(15, 147),
+	Vector2.new(-39, 104),
+	Vector2.new(39, 104),
+	Vector2.new(-21, 74),
+	Vector2.new(21, 74),
+	Vector2.new(0, 61),
+}
+local C, A, rgb = CFrame.new, CFrame.Angles, Color3.fromRGB
+local navy, indigo, hair = rgb(29, 27, 51), rgb(43, 43, 83), rgb(15, 21, 39)
+local gold, jade, mint = rgb(225, 174, 86), rgb(20, 101, 96), rgb(66, 249, 207)
+local pale, ivory, skin = rgb(255, 242, 142), rgb(248, 241, 216), rgb(245, 185, 135)
+local metal, neon, ball = Enum.Material.Metal, Enum.Material.Neon, Enum.PartType.Ball
+local debris = game:GetService("Debris")
+local tween = game:GetService("TweenService")
+local function shine(frame, size, col, life, alpha, shape)
+	local p = Instance.new("Part")
+	p.Name = "Pulso de jade"
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Material = neon
+	p.Color = col
+	if shape then
+		p.Shape = shape
+	end
+	p.Size = size
+	p.CFrame = frame
+	p.Transparency = alpha
+	p.Parent = Workspace
+	debris:AddItem(p, life)
+	return p
+end
+local function ray(a, b, w, col)
+	local d = (a - b).Magnitude
+	if d < 0.02 then
+		return
+	end
+	local p = shine(CFrame.lookAt((a + b) * 0.5, b), V(w, w, d + 0.054), col, 0.29, 0.09)
+	tween:Create(p, TweenInfo.new(0.27), { Transparency = 1, Size = V(0.015, 0.015, d) }):Play()
+end
+local function floorAt(pt)
+	return V(pt.X, groundY(pt.X, pt.Z, pt.Y + 7) + 0.18, pt.Z)
+end
+local function warnArea(pt, r, time, col)
+	local p =
+		shine(C(floorAt(pt)) * A(0, 0, math.pi / 2), V(0.085, 2 * r, 2 * r), col, time, 0.82, Enum.PartType.Cylinder)
+	tween:Create(p, TweenInfo.new(time), { Transparency = 0.47 }):Play()
+	return p
+end
+local function releaseJade(k, pt, r, dir)
+	local g = floorAt(pt)
+	local side = dir:Cross(up)
+	local last
+	for i = 0, 16 do
+		local a = (k == 1 and (i / 16 - 0.5) * 2.6 or i * math.pi / 8)
+		local b = g + (dir * math.cos(a) + side * math.sin(a)) * r + up * (k == 1 and 2.4 + 1.4 * math.sin(a) or 0.24)
+		if last then
+			ray(last, b, k == 1 and 0.31 or 0.136, k == 1 and pale or mint)
+		end
+		last = b
+	end
+	if k == 2 then
+		last = g
+		for i = 1, 9 do
+			local b = g + up * (i * 3.1) + V(math.random(-19, 19) * 0.1, 0, math.random(-18, 18) * 0.1)
+			ray(last, b, 0.34, mint)
+			ray(last, b, 0.117, ivory)
+			last = b
+		end
+	elseif k == 3 then
+		for i = 1, 8 do
+			local a = i * math.pi / 4
+			local b = g + V(math.sin(a), 0, math.cos(a)) * r
+			ray(g + up * 0.6, b, 0.16, mint)
+			ray(b, b + up * 5, 0.24, pale)
+		end
+	end
+	local p = shine(C(g + up * 1.6), V(0.4, 0.4, 0.4), mint, 0.42, 0.27, ball)
+	tween:Create(p, TweenInfo.new(0.38), { Size = V(r * 1.4, 3, r * 1.4), Transparency = 1 }):Play()
+	local sound = Instance.new("Sound")
+	sound.SoundId = "rbxasset://sounds/impact_land.mp3"
+	sound.PlaybackSpeed = k == 1 and 1.4 or 0.77
+	sound.Volume = 0.51
+	sound.RollOffMaxDistance = 79
+	sound.Parent = p
+	sound:Play()
+end
+local guards = {}
+local function eligible(plr)
+	local ch = plr.Character
+	local h, r = aliveParts(ch)
+	if
+		h
+		and plr:GetAttribute("Power")
+		and plr:GetAttribute("IntroTerminada") ~= false
+		and not ch:FindFirstChildOfClass("ForceField")
+	then
+		return r
+	end
+end
+local function pose(g, now, stage)
+	local stride = g.walking and math.sin(now * 9) * 0.52 or 0
+	local lift = stage == 1 and 1.95 or stage == 2 and 1.23 or 0.18
+	local function turn(key, x, y, z)
+		local j = g.rig[key]
+		j[1].C0 = j[2] * A(x, y, z)
+	end
+	turn("Right Shoulder", lift - stride * 0.58, stage == 2 and 0.71 or -0.14, stage == 1 and 0.59 or 0.06)
+	turn("Left Shoulder", stage == 1 and 1.24 or 0.18 + stride * 0.69, 0, -0.13)
+	turn("Left Hip", -stride, 0, -0.045)
+	turn("Right Hip", stride, 0, 0.045)
+	turn("Neck", math.sin(now * 3) * 0.045, stage == 1 and 0.19 or 0, 0)
+end
+local function cancelCast(g)
+	if g.cast then
+		g.cast.mark:Destroy()
+		g.cast = nil
+	end
+end
+local function tickGuardian(g, now, counts)
+	local m, root, h = g.m, g.root, g.h
+	if not m.Parent or h.Health <= 0 or not root.Parent then
+		cancelCast(g)
+		guards[m] = nil
+		return
+	end
+	if root.Anchored or (m:GetAttribute("Held") or 0) > 0 or h.PlatformStand then
+		cancelCast(g)
+		g.ready = now + 0.57
+		g.walking = false
+		pose(g, now, 0)
+		return
+	end
+	local here = root.Position
+	local home = g.base.Position
+	if h.Health < (g.lastHP or h.MaxHealth) then
+		g.alert = now + 7
+	end
+	g.lastHP = h.Health
+	local distHome = (here - home).Magnitude
+	if distHome > 84 then
+		cancelCast(g)
+		m:PivotTo(g.base)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		g.ready = now + 1.5
+		g.target = nil
+		return
+	end
+	local cast = g.cast
+	if cast then
+		if
+			cast.player.Character ~= cast.character
+			or not eligible(cast.player)
+			or (here - cast.start).Magnitude > 5
+		then
+			cancelCast(g)
+			g.ready = now + 1
+			return
+		end
+		counts[cast.player] = (counts[cast.player] or 0) + 1
+		if now < cast.at then
+			return
+		end
+		cancelCast(g)
+		g.recover = now + 0.34
+		g.ready = now + (h.Health <= 120 and 1.48 or 2.1)
+		pose(g, now, 2)
+		releaseJade(cast.kind, cast.pt, cast.radius, cast.dir)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local r = eligible(plr)
+			if r then
+				local delta = r.Position - cast.pt
+				local flat = delta * V(1, 0, 1)
+				if
+					flat.Magnitude <= cast.radius
+					and math.abs(delta.Y) < 5.6
+					and (cast.kind ~= 1 or flat.Magnitude < 0.2 or flat.Unit:Dot(cast.dir) >= 0.26)
+					and visible(here, r.Position)
+				then
+					damage(plr.Character, cast.amount)
+				end
+			end
+		end
+		return
+	end
+	if now < g.recover then
+		return
+	end
+	local target, enemy, score = nil, nil, math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local r = eligible(plr)
+		if r and (counts[plr] or 0) < 2 then
+			local d = (r.Position - here).Magnitude
+			local retained = g.target == plr
+			local cost = d - (retained and 9 or 0)
+			if
+				d <= ((g.alert or 0) > now and 64 or retained and 49 or 33)
+				and (r.Position - home).Magnitude <= ((g.alert or 0) > now and 65 or 51)
+				and cost < score
+				and visible(here, r.Position)
+			then
+				target, enemy, score = plr, r, cost
+			end
+		end
+	end
+	g.target = target
+	if not target then
+		local angle = math.floor(now / 3.7 + home.X * 0.16 + home.Z * 0.31) * 2.4
+		local patrol = home + V(math.cos(angle), 0, math.sin(angle)) * 4.1
+		local goal = distHome > 8 and home or patrol
+		if not visible(here, goal) then
+			goal = home
+		end
+		g.walking = (goal - here).Magnitude > 1.18
+		h:MoveTo(goal)
+		if distHome <= 8 then
+			g.returnSince = nil
+			pose(g, now, 0)
+			return
+		end
+		if g.walking then
+			g.returnSince = g.returnSince or now
+			if now - g.returnSince > 6 then
+				m:PivotTo(g.base)
+				g.returnSince = nil
+			end
+		else
+			g.returnSince = nil
+		end
+		pose(g, now, 0)
+		return
+	end
+	g.returnSince = nil
+	counts[target] = (counts[target] or 0) + 1
+	local delta = (enemy.Position - here) * V(1, 0, 1)
+	local d = delta.Magnitude
+	local dir = d > 0.05 and delta.Unit or forward(root)
+	if d > 5.3 and (d > 25 or g.nextKind ~= 2 or now < g.ready) then
+		h:MoveTo(enemy.Position - dir * 3.4)
+		g.walking = true
+		pose(g, now, 0)
+		return
+	end
+	g.walking = false
+	h:MoveTo(here)
+	if now < g.ready then
+		pose(g, now, 0)
+		return
+	end
+	root.CFrame = CFrame.lookAt(here, here + dir)
+	local k = g.nextKind
+	g.nextKind = k % 3 + 1
+	local pt = k == 2 and enemy.Position or here
+	local radius = ({ 7.5, 6.4, 12 })[k]
+	local delay = ({ 0.56, 0.89, 1.15 })[k]
+	local mark = warnArea(pt, radius, delay, k == 1 and pale or mint)
+	g.cast = {
+		player = target,
+		character = target.Character,
+		start = here,
+		pt = pt,
+		dir = dir,
+		at = now + delay,
+		kind = k,
+		radius = radius,
+		mark = mark,
+		amount = ({ 12, 17, 22 })[k],
+	}
+	pose(g, now, 1)
+end
+local nextThink = 0
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if now < nextThink then
+		return
+	end
+	nextThink = now + 0.11
+	local counts = {}
+	for _, g in pairs(guards) do
+		if g.cast then
+			tickGuardian(g, now, counts)
+		end
+	end
+	for _, g in pairs(guards) do
+		if not g.cast then
+			tickGuardian(g, now, counts)
+		end
+	end
+end)
+
+local function guardian(spot)
+	local y = groundY(spot.X, spot.Y, 100)
+	local base = CFrame.new(spot.X, y + 3.1, spot.Y) * CFrame.Angles(0, math.pi, 0)
+	local m = Instance.new("Model")
+	m.Name = "Kitsune de jade"
+	local rig = {}
+	local function piece(parent, name, size, offset, color, material, shape)
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Size = size
+		p.CFrame = (parent and parent.CFrame or base) * offset
+		p.Color = color
+		p.Material = material or Enum.Material.SmoothPlastic
+		if shape then
+			p.Shape = shape
+		end
+		p.Massless = parent ~= nil
+		p.CanCollide = false
+		p.CanTouch = false
+		p.CanQuery = false
+		p.CastShadow = parent == nil or size.Magnitude > 1
+		p.Parent = m
+		if parent then
+			local w = Instance.new("WeldConstraint")
+			w.Part0 = parent
+			w.Part1 = p
+			w.Parent = p
+		end
+		return p
+	end
+	local function bone(parent, key, name, offset, pivot, size, color)
+		local p = piece(nil, name, size, offset, color)
+		p.Massless = true
+		p.CanQuery = true
+		p.CanTouch = true
+		local j = Instance.new("Motor6D")
+		j.Name = key
+		j.Part0, j.Part1 = parent, p
+		j.C0 = parent.CFrame:ToObjectSpace(base * pivot)
+		j.C1 = p.CFrame:ToObjectSpace(base * pivot)
+		j.Parent = parent
+		rig[key] = { j, j.C0 }
+		return p
+	end
+	local root = piece(nil, "HumanoidRootPart", V(2, 2, 1), C(), navy)
+	root.Transparency = 1
+	root.CanQuery = true
+	local torso = bone(root, "RootJoint", "Torso", C(), C(), V(2, 2, 1), navy)
+	torso.CanCollide = true
+	local head = bone(torso, "Neck", "Head", C(0, 1.66, 0), C(0, 1, 0), V(1.58, 1.33, 1.29), skin)
+	head.CanCollide = true
+	local function deco(parent, name, x, y, z, w, h, d, c, rot, mat, shape)
+		return piece(parent, name, V(w, h, d), C(x, y, z) * A(0, 0, rot or 0), c, mat, shape)
+	end
+	local function line(parent, a, b, w, color, mat)
+		return piece(
+			parent,
+			"Filigrana",
+			V(w, w, (a - b).Magnitude + 0.013),
+			CFrame.lookAt((a + b) * 0.5, b),
+			color,
+			mat
+		)
+	end
+	local function path(parent, pts, w, color, mat)
+		for k = 2, #pts do
+			line(parent, pts[k - 1], pts[k], w, color, mat)
+		end
+	end
+	local function spotOn(parent, x, y, z, r, c)
+		deco(parent, "Remache", x, y, z, r, r, r * 0.55, c, 0, metal, ball)
+	end
+	deco(head, "Cabello", 0, 0.57, 0.04, 1.94, 0.7, 1.62, hair)
+	deco(head, "Nuca", 0, 0.02, 0.58, 1.88, 1.51, 0.54, hair)
+	for i = -3, 3 do
+		local x = i * 0.234
+		local y = 0.51 + 0.08 * math.sin(i * 4)
+		deco(head, "Flequillo", x, y, -0.665, 0.34, 0.58, 0.22, hair, 0.6 - i * 0.16)
+		deco(head, "Mechón", x * 1.09, 0.86 - 0.034 * math.abs(i), 0.05, 0.32, 0.56, 1.37, hair, -0.44 + i * 0.31)
+	end
+	deco(head, "Gesto", 0, -0.388, -0.653, 0.256, 0.028, 0.028, hair)
+	path(
+		head,
+		{ V(0.39, -0.14, -0.66), V(0.48, -0.26, -0.66), V(0.41, -0.26, -0.66), V(0.51, -0.395, -0.66) },
+		0.028,
+		mint,
+		neon
+	)
+	deco(head, "Diadema", 0, 0.446, -0.817, 0.29, 0.29, 0.094, gold, 0.785, metal)
+	deco(head, "Piedra", 0, 0.446, -0.875, 0.16, 0.16, 0.061, jade, 0.785, metal)
+	deco(torso, "Cuello", 0, 0.895, 0, 2.04, 0.23, 1.1, hair)
+	deco(torso, "Obi", 0, -0.69, 0, 2.18, 0.36, 1.18, jade)
+	deco(torso, "Nudo", 0, -0.69, -0.65, 0.34, 0.37, 0.21, gold, 0.785, metal)
+	for i = 0, 2 do
+		spotOn(torso, 0, 0.54 - i * 0.41, -0.522, 0.13, gold)
+	end
+	local hand
+	for _, s in ipairs({ -1, 1 }) do
+		local side = s == 1 and "Right" or "Left"
+		local cloth = s == 1 and indigo or jade
+		local arm = bone(
+			torso,
+			side .. " Shoulder",
+			side .. " Arm",
+			C(s * 1.51, 0, 0),
+			C(s * 1.43, 0.78, 0),
+			V(0.93, 1.98, 1),
+			cloth
+		)
+		local leg =
+			bone(torso, side .. " Hip", side .. " Leg", C(s * 0.51, -2, 0), C(s * 0.51, -1, 0), V(0.97, 2, 0.98), navy)
+		if s == 1 then
+			hand = arm
+		end
+		deco(head, "Ojo", s * 0.374, -0.046, -0.654, 0.427, 0.236, 0.039, ivory, -s * 0.09, nil, ball)
+		deco(head, "Iris", s * 0.367, -0.041, -0.687, 0.171, 0.21, 0.04, mint, 0, neon, ball)
+		deco(head, "Pupila", s * 0.367, -0.023, -0.712, 0.057, 0.123, 0.024, hair)
+		deco(head, "Ceja", s * 0.366, 0.117, -0.71, 0.54, 0.073, 0.074, hair, s * 0.29)
+		deco(head, "Sien", s * 0.842, 0.037, -0.195, 0.247, 1.29, 0.89, hair, s * 0.18)
+		deco(head, "Punta", s * 0.88, -0.551, -0.263, 0.172, 0.56, 0.63, jade, -s * 0.27)
+		deco(head, "Asta", s * 0.411, 0.63, -0.789, 0.157, 0.803, 0.169, gold, -s * 0.879, metal)
+		deco(head, "Jade", s * 0.742, 0.975, -0.71, 0.117, 0.39, 0.141, mint, -s * 0.35, neon)
+		deco(torso, "Haori", s * 0.719, -0.09, 0, 0.656, 2.28, 1.15, cloth)
+		deco(torso, "Ribete", s * 0.396, -0.076, -0.589, 0.043, 2.23, 0.043, gold, 0, metal)
+		line(torso, V(s * 0.83, 0.55, -0.6), V(0, 0.239, -0.609), 0.051, gold, metal)
+		deco(torso, "Borla", s * 0.812, 0.36, -0.639, 0.094, 0.36, 0.116, gold)
+		deco(arm, "Manga", 0, -0.27, 0, 1.048, 1.13, 1.134, cloth)
+		deco(arm, "Puño", 0, -0.96, 0, 0.96, 0.354, 1.024, skin)
+		deco(arm, "Borde", 0, -0.79, 0, 1.06, 0.105, 1.15, ivory)
+		for k = 0, 2 do
+			local y = 0.92 - 0.31 * k
+			deco(arm, "Laca", s * (0.057 + k * 0.055), y, 0, 1.054, 0.337, 1.243, jade, s * 0.34, metal)
+			deco(arm, "Oro", s * (0.096 + k * 0.055), y - 0.134, 0, 1.09, 0.073, 1.28, gold, s * 0.34, metal)
+			spotOn(arm, s * (0.25 + k * 0.055), y + 0.07, -0.626, 0.089, gold)
+		end
+		deco(leg, "Polaina", 0, -0.433, 0, 1, 0.633, 1.06, jade)
+		for _, q in ipairs({ -1, 1 }) do
+			deco(leg, "Trenza", 0, -0.407, -0.55, 0.98, 0.068, 0.06, gold, q * 0.29)
+		end
+		deco(leg, "Tabi", 0, -0.795, -0.072, 0.983, 0.324, 1.21, ivory)
+		deco(leg, "Suela", 0, -0.953, -0.072, 1, 0.116, 1.24, gold)
+		if s == 1 then
+			path(
+				arm,
+				{ V(-0.32, 0.36, -0.58), V(0.08, 0.044, -0.58), V(-0.112, -0.249, -0.58), V(0.345, -0.68, -0.58) },
+				0.03,
+				mint,
+				neon
+			)
+			path(
+				torso,
+				{ V(0.89, 0.29, -0.59), V(0.553, -0.063, -0.59), V(0.764, -0.471, -0.59), V(0.579, -0.93, -0.59) },
+				0.024,
+				mint,
+				neon
+			)
+		else
+			for k = 0, 2 do
+				local y = -0.61 + 0.265 * k
+				path(
+					arm,
+					{
+						V(-0.44, y, -0.58),
+						V(-0.21, y + 0.14, -0.58),
+						V(0.02, y, -0.58),
+						V(0.25, y + 0.14, -0.58),
+						V(0.453, y, -0.58),
+					},
+					0.033,
+					gold
+				)
+			end
+		end
+	end
+	local mask = deco(head, "Máscara kitsune", 0.79, 0.645, -0.94, 1.013, 1.287, 0.42, ivory, -0.38, nil, ball)
+	for _, s in ipairs({ -1, 1 }) do
+		deco(mask, "Oreja", s * 0.316, 0.514, 0.014, 0.235, 0.583, 0.22, ivory, -s * 0.365)
+		deco(mask, "Interior", s * 0.316, 0.528, -0.109, 0.129, 0.39, 0.054, jade, -s * 0.365)
+		deco(mask, "Antifaz", s * 0.219, 0.092, -0.193, 0.354, 0.123, 0.079, hair, s * 0.41, nil, ball)
+		deco(mask, "Trazo", s * 0.26, -0.11, -0.177, 0.257, 0.054, 0.058, jade, s * 0.43)
+	end
+	deco(mask, "Hocico", 0, -0.268, -0.207, 0.479, 0.379, 0.289, ivory, 0, nil, ball)
+	deco(mask, "Nariz", 0, -0.212, -0.354, 0.162, 0.091, 0.062, jade)
+	deco(mask, "Marca", 0, 0.341, -0.18, 0.145, 0.145, 0.05, gold, 0.785, metal)
+	local hilt = deco(hand, "Empuñadura", 0, -0.875, -0.739, 0.166, 1.29, 0.171, hair, 1.83)
+	deco(hilt, "Guarda", 0, 0.53, 0, 0.69, 0.112, 0.67, gold, 0, metal)
+	for i = 0, 4 do
+		local x = -i * i * 0.014
+		deco(hilt, "Filo de jade", x, 0.918 + i * 0.729, 0, 0.235, 0.774, 0.114, jade, i * 0.039, metal)
+		deco(hilt, "Luz", x + 0.107, 0.918 + i * 0.729, -0.061, 0.048, 0.77, 0.045, mint, i * 0.039, neon)
+	end
+	path(
+		hilt,
+		{
+			V(0, 0.61, -0.08),
+			V(-0.086, 1.31, -0.08),
+			V(0.025, 1.69, -0.08),
+			V(-0.14, 2.54, -0.08),
+			V(-0.08, 2.84, -0.08),
+			V(-0.255, 4.12, -0.08),
+		},
+		0.03,
+		pale,
+		neon
+	)
+	local hum = Instance.new("Humanoid")
+	hum.WalkSpeed = 13
+	hum.BreakJointsOnDeath = false
+	hum.MaxHealth = 300
+	hum.Health = 300
+	hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Viewer
+	hum.NameDisplayDistance = 32
+	hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOn
+	hum.HealthDisplayDistance = 55
+	hum.Parent = m
+	m.PrimaryPart = root
+	m.Parent = Workspace
+	CollectionService:AddTag(m, "PowerTarget")
+	pcall(function()
+		root:SetNetworkOwner(nil)
+	end)
+	local g = { m = m, root = root, h = hum, rig = rig, base = base, ready = os.clock() + 2, recover = 0, nextKind = 1 }
+	guards[m] = g
+	hum.Died:Once(function()
+		cancelCast(g)
+		guards[m] = nil
+		task.delay(1.2, function()
+			if m.Parent then
+				m:Destroy()
+			end
+		end)
+		task.delay(6, guardian, spot)
+	end)
+end
+while not Workspace:GetAttribute("BattlefieldReady") do
+	task.wait(0.2)
+end
+refreshFloor()
+for _, spot in ipairs(spots) do
+	guardian(spot)
+	task.wait(0.08)
+end
